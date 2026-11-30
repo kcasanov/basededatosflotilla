@@ -819,10 +819,36 @@ function managedGlobalCredentials_() {
 
 function verificarEnlaceCentroCuentas() {
   const {url, token} = managedGlobalCredentials_();
-  const sheets = Object.values(MANAGED_GLOBAL_OWNERS_).map(owner =>
-    managedGlobalRequest_({url,token,owner}, 'getEntityOverview').sheetName);
-  Logger.log('Acceso confirmado a: '+sheets.join(', '));
-  return sheets;
+  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
+  const accounts = sheetObjects_(main.getSheetByName('Cuentas'));
+  const expectedSheets = {CATA:'Cuentas mensuales Cata', NEGOCIO:'Cuentas sociedad'};
+  const results = Object.entries(MANAGED_GLOBAL_OWNERS_).map(([entity, owner]) => {
+    const result = managedGlobalRequest_({url,token,owner}, 'getEntityOverview');
+    if (result.owner !== owner || result.sheetName !== expectedSheets[entity]) {
+      throw new Error('Centro de Cuentas devolvió una pestaña inesperada para '+owner+'.');
+    }
+    const centralIds = new Set((result.accounts || [])
+      .filter(account => account.type === 'cuenta')
+      .map(account => String(account.id || '').trim().toLowerCase()));
+    const mapping = managedGlobalDestinations_(main, entity);
+    const missing = [];
+    let confirmed = 0;
+    accounts.filter(account => managedEntity_(account) === entity && account.CuentaID &&
+      String(account.Activa).toUpperCase() !== 'FALSE' &&
+      !(entity === 'CATA' && account.CuentaID === 'mami')).forEach(account => {
+      const destinations = mapping.get(String(account.CuentaID)) || [];
+      const invalid = destinations.filter(id => !centralIds.has(id));
+      confirmed += destinations.length - invalid.length;
+      if (!destinations.length || invalid.length) {
+        missing.push(String(account.Nombre || account.CuentaID) +
+          (invalid.length ? ' (destino no encontrado: '+invalid.join(', ')+')' : ' (sin enlace)'));
+      }
+    });
+    Logger.log(result.sheetName+' · '+confirmed+' destinos confirmados' +
+      (missing.length ? ' · Pendientes: '+missing.join(', ') : ' · Sin pendientes'));
+    return {sheet:result.sheetName, confirmed, missing};
+  });
+  return {ok:results.every(item => !item.missing.length), results};
 }
 
 function managedGlobalRequest_(settings, action, payload) {
