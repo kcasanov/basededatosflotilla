@@ -998,6 +998,8 @@ function managedGlobalSync_(main, entity, weeks, settings) {
       const before = managedGlobalAllocated_(applicable, iva, week, cash.before);
       const total = managedGlobalAllocated_(applicable, iva, week, cash.total);
       total.forEach((cents,source) => {
+        // Mami stays in the weekly budget. Its transfer is confirmed in the browser.
+        if (entity === 'CATA' && source === 'mami') return;
         const delta = cents - (before.get(source) || 0);
         if (!delta) return;
         const dest = mappings.get(source);
