@@ -783,18 +783,7 @@ function managedGlobalSyncSafe_(main, entity, weeks, manual) {
   if (!entity) return null;
   const errorResult = (message, detail) => ({ok:false, entity, message, detail});
   try {
-    const prefix = isTestMode_() ? 'FLOTILLA_TEST_CENTRO_' : 'FLOTILLA_CENTRO_';
-    const url = String(props_().getProperty(prefix+'URL') || '').trim();
-    const token = String(props_().getProperty(prefix+'TOKEN') || '').trim();
-    if (!url || !token) {
-      return errorResult('Falta configurar la conexión con Centro de Cuentas en Apps Script.', '');
-    }
-    if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url)) {
-      throw new Error('La URL de Centro de Cuentas debe ser la dirección publicada de Apps Script.');
-    }
-    if (isTestMode_() && (!props_().getProperty('FLOTILLA_CENTRO_URL') || url === props_().getProperty('FLOTILLA_CENTRO_URL'))) {
-      throw new Error('Configurá primero la URL de producción y usá una implementación de Centro de Cuentas distinta para las pruebas.');
-    }
+    const {prefix, url, token} = managedGlobalCredentials_();
     const settings = {url, token, owner:MANAGED_GLOBAL_OWNERS_[entity]};
     let start = props_().getProperty(prefix+'INICIO');
     if (!start) {
@@ -812,6 +801,28 @@ function managedGlobalSyncSafe_(main, entity, weeks, manual) {
     log_('CENTRAL_SYNC', entity, 'MANAGED_SYNC_ERROR', detail);
     return errorResult('La distribución quedó pendiente. Podés reintentar con Actualizar archivo global.', detail);
   }
+}
+
+function managedGlobalCredentials_() {
+  const prefix = isTestMode_() ? 'FLOTILLA_TEST_CENTRO_' : 'FLOTILLA_CENTRO_';
+  const url = String(props_().getProperty(prefix+'URL') || '').trim();
+  const token = String(props_().getProperty(prefix+'TOKEN') || '').trim();
+  if (!url || !token) throw new Error('Falta configurar FLOTILLA_CENTRO_URL y FLOTILLA_CENTRO_TOKEN en Apps Script.');
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url)) {
+    throw new Error('La URL de Centro de Cuentas debe ser la dirección publicada de Apps Script.');
+  }
+  if (isTestMode_() && (!props_().getProperty('FLOTILLA_CENTRO_URL') || url === props_().getProperty('FLOTILLA_CENTRO_URL'))) {
+    throw new Error('Configurá primero la URL de producción y usá una implementación de Centro de Cuentas distinta para las pruebas.');
+  }
+  return {prefix, url, token};
+}
+
+function verificarEnlaceCentroCuentas() {
+  const {url, token} = managedGlobalCredentials_();
+  const sheets = Object.values(MANAGED_GLOBAL_OWNERS_).map(owner =>
+    managedGlobalRequest_({url,token,owner}, 'getEntityOverview').sheetName);
+  Logger.log('Acceso confirmado a: '+sheets.join(', '));
+  return sheets;
 }
 
 function managedGlobalRequest_(settings, action, payload) {
