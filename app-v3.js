@@ -158,8 +158,14 @@ async function savePaymentV3() {
     closePaymentV3(); await loadProductionData(); renderAll();
     window.refreshPlanInBackgroundV34?.();
     if (paymentIsPersonal) await offerCentralFunding(beforeCentral, fundingTuesday);
+    reportManagedPaymentSyncV5(res.globalDistribution);
   } catch (e) { alert(e.message || 'Error registrando el abono'); }
   finally { $('savePaymentButton').disabled = false; }
+}
+function reportManagedPaymentSyncV5(result) {
+  if (!result) return;
+  if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(result);
+  if (!result.ok) alert('Movimiento guardado en Flotilla. ' + result.message);
 }
 async function removeLastPaymentV3(encodedKey) {
   const st=paymentState[decodeURIComponent(encodedKey)];
@@ -389,6 +395,7 @@ async function saveUberWeekV3(vehicleId) {
     await loadProductionData(); await loadPlanDashboardV3(true); renderAll();
     alert(`Semana guardada. Disponible Uber: ${money(r.rawAvailable)} · saldo arrastrado: ${money(r.carryIn||0)} · pendiente de esa cuota: ${money(r.targetPending)}${Number(r.unapplied||0)>0?' · sobrante no arrastrado: '+money(r.unapplied):''}.`);
     if(uberIsPersonal)await offerCentralFunding(beforeCentral,uberFundingTuesday);
+    reportManagedPaymentSyncV5(r.globalDistribution);
   }catch(e){alert(e.message||'Error guardando Uber');}
 }
 
@@ -906,6 +913,7 @@ async function reverseMovement(id) {
     const r=await backend('unmarkPayment',{sessionToken:sessionStorage.getItem(SESSION_KEY),pagoId:id});
     if(!r.ok)throw new Error(r.message || 'No se pudo reversar');
     await loadProductionData(); await loadPlanDashboardV3(true); renderAll();
+    reportManagedPaymentSyncV5(r.globalDistribution);
     if(r.globalAdjustment?.ok===false){
       const detail=(r.globalAdjustment.errors||[]).map(x=>x.cuentaId+': '+x.message).join('\n');
       alert((r.warning||'El pago se reversó, pero quedó pendiente revisar el archivo global.')+(detail?'\n\n'+detail:''));
