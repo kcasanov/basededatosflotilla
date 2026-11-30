@@ -554,7 +554,7 @@ function centralConfigValue_(key, fallback) {
 
 function centralActiveMappings_() {
   var ss = SpreadsheetApp.openById(mainSpreadsheetId_());
-  return sheetObjects_(ss.getSheetByName('Central_Map')).filter(function(r){return bool_(r.Activo);});
+  return sheetObjects_(ss.getSheetByName('Central_Map')).filter(function(r){return bool_(r.Activo) && String(r.Modo || '').toUpperCase() !== 'ENTIDAD';});
 }
 
 function centralSyncState_(weekDate, syncKey) {
@@ -758,59 +758,84 @@ function centralScheduledRows_(vehicles, plans, weekDate) {
 }
 
 /*
- * Cata and Sociedad keep an allocation report in a native Google Sheet.
- * Each week/account is a snapshot, so sending the same change again cannot add
- * money twice. The payment ledger in Flotilla remains the source of truth.
+ * Entity balances are owned by Centro de Cuentas. Flotilla sends only the
+ * difference between the allocated amount and what Centro already received.
  */
-const MANAGED_GLOBAL_TABS_ = {CATA:'Carros de Cata', NEGOCIO:'Sociedad'};
-const MANAGED_GLOBAL_HEADERS_ = ['Subcuenta','Asignado acumulado (CRC)','ID subcuenta','','Semana','Subcuenta','Asignado (CRC)','ID subcuenta'];
-const MANAGED_GLOBAL_PENDING_ = 'FLOTILLA_MANAGED_GLOBAL_PENDING';
+const MANAGED_GLOBAL_OWNERS_ = {CATA:'cata', NEGOCIO:'sociedad'};
+const MANAGED_GLOBAL_STATE_HEADERS_ = ['Entidad','Semana','CuentaFlotilla','CuentaCentral','AplicadoCentimos','PendienteCentimos','OperacionID'];
 
 function managedEntity_(vehicle) {
   const entity = String(vehicle && vehicle.Entidad || '').toUpperCase();
-  return Object.prototype.hasOwnProperty.call(MANAGED_GLOBAL_TABS_, entity) ? entity : '';
-}
-
-function managedGlobalSettings_(main) {
-  const keys = ['FLOTILLA_MANAGED_GLOBAL_SPREADSHEET_ID','FLOTILLA_MANAGED_GLOBAL_START'];
-  const config = isTestMode_() ? null : new Map(
-    sheetObjects_(main.getSheetByName('Config')).map(row => [String(row.Clave), row.Valor]));
-  const values = keys.map(key => config ? config.get(key) : props_().getProperty(key));
-  const id = String(values[0] || '').trim();
-  if (!id) return null;
-  if (isTestMode_() && (id === GLOBAL_ACCOUNTS_SPREADSHEET_ID_ || id === SPREADSHEET_ID ||
-      sheetObjects_(SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName('Config')).some(row => row.Clave === keys[0] && row.Valor === id))) {
-    throw new Error('Pruebas: usá un archivo de destino distinto del de producción.');
-  }
-  const start = new Date(values[1] || NaN).getTime();
-  if (!Number.isFinite(start) || id === main.getId()) {
-    throw new Error('Revisá el destino y la fecha de inicio del enlace al archivo global.');
-  }
-  return {id, start};
-}
-
-function managedGlobalAction_(body) {
-  const entity = managedEntity_({Entidad:body.entidad});
-  if (!entity) return {ok:false,message:'Seleccioná Cata o Sociedad.'};
-  const result = managedGlobalSyncSafe_(SpreadsheetApp.openById(mainSpreadsheetId_()), entity, []);
-  return result || {ok:false,message:'Falta configurar el enlace de Cata y Sociedad al archivo global.'};
+  return Object.prototype.hasOwnProperty.call(MANAGED_GLOBAL_OWNERS_, entity) ? entity : '';
 }
 
 function managedGlobalWeek_(payment) {
   return centralPaymentDistribution_(payment.FechaProgramada, payment.FechaReal || payment.CreatedAt).weekDate;
 }
 
-function managedGlobalSyncSafe_(main, entity, weeks) {
+function managedGlobalAction_(body) {
+  const entity = managedEntity_({Entidad:body.entidad});
+  if (!entity) return {ok:false,message:'Seleccioná Cata o Sociedad.'};
+  return managedGlobalSyncSafe_(SpreadsheetApp.openById(mainSpreadsheetId_()), entity, [], true);
+}
+
+function managedGlobalSyncSafe_(main, entity, weeks, manual) {
   if (!entity) return null;
+  const errorResult = (message, detail) => ({ok:false, entity, message, detail});
   try {
-    const settings = managedGlobalSettings_(main);
-    if (!settings) return null;
+    const prefix = isTestMode_() ? 'FLOTILLA_TEST_CENTRO_' : 'FLOTILLA_CENTRO_';
+    const url = String(props_().getProperty(prefix+'URL') || '').trim();
+    const token = String(props_().getProperty(prefix+'TOKEN') || '').trim();
+    if (!url || !token) {
+      return errorResult('Falta configurar la conexión con Centro de Cuentas en Apps Script.', '');
+    }
+    if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url)) {
+      throw new Error('La URL de Centro de Cuentas debe ser la dirección publicada de Apps Script.');
+    }
+    if (isTestMode_() && (!props_().getProperty('FLOTILLA_CENTRO_URL') || url === props_().getProperty('FLOTILLA_CENTRO_URL'))) {
+      throw new Error('Configurá primero la URL de producción y usá una implementación de Centro de Cuentas distinta para las pruebas.');
+    }
+    const settings = {url, token, owner:MANAGED_GLOBAL_OWNERS_[entity]};
+    let start = props_().getProperty(prefix+'INICIO');
+    if (!start) {
+      if (!manual) return errorResult('En esta vista, usá Actualizar archivo global para activar el enlace.', 'Los pagos hechos antes de la activación no se trasladan automáticamente.');
+      // Confirm credentials before recording the cutover. Both entities share it.
+      managedGlobalRequest_(settings, 'getEntityOverview');
+      start = new Date().toISOString();
+      props_().setProperty(prefix+'INICIO', start);
+    }
+    settings.start = new Date(start).getTime();
+    if (!Number.isFinite(settings.start)) throw new Error('La fecha de inicio del enlace no es válida.');
     return managedGlobalSync_(main, entity, weeks, settings);
   } catch (error) {
     const detail = String(error && error.message || error);
     log_('CENTRAL_SYNC', entity, 'MANAGED_SYNC_ERROR', detail);
-    return {ok:false, entity, message:'La distribución quedó pendiente en el archivo global. Usá Actualizar archivo global en esta vista.', detail};
+    return errorResult('La distribución quedó pendiente. Podés reintentar con Actualizar archivo global.', detail);
   }
+}
+
+function managedGlobalRequest_(settings, action, payload) {
+  let response;
+  try {
+    response = payload
+      ? UrlFetchApp.fetch(settings.url, {
+        method:'post', contentType:'application/json', muteHttpExceptions:true,
+        payload:JSON.stringify(Object.assign({},payload,{action,token:settings.token,owner:settings.owner}))
+      })
+      : UrlFetchApp.fetch(settings.url+'?action='+encodeURIComponent(action)+'&owner='+encodeURIComponent(settings.owner)+'&token='+encodeURIComponent(settings.token),
+        {muteHttpExceptions:true});
+  } catch (_) {
+    throw new Error('No se pudo contactar a Centro de Cuentas. Revisá la autorización de Apps Script.');
+  }
+  let result;
+  try { result = JSON.parse(response.getContentText()); } catch (_) {
+    throw new Error('Centro de Cuentas no devolvió una respuesta válida. Revisá la URL y los permisos de la implementación.');
+  }
+  if (response.getResponseCode() !== 200 || result?.ok !== true) {
+    const reason = String(result?.error || result?.message || 'Centro de Cuentas rechazó el movimiento.');
+    throw new Error(reason.split(settings.token).join('[oculto]'));
+  }
+  return result;
 }
 
 function managedGlobalAllocated_(accounts, iva, week, cash) {
@@ -834,13 +859,94 @@ function managedGlobalAllocated_(accounts, iva, week, cash) {
   return assigned;
 }
 
+
+function managedGlobalStateSheet_(main) {
+  const title = 'Central_Entidades_Sync';
+  const existing = main.getSheetByName(title);
+  if (existing) {
+    if (existing.getRange(1,1,1,MANAGED_GLOBAL_STATE_HEADERS_.length).getValues()[0].join('|') !== MANAGED_GLOBAL_STATE_HEADERS_.join('|')) {
+      throw new Error('La hoja de control de sincronización tiene otros encabezados.');
+    }
+    return existing;
+  }
+  const sheet = main.insertSheet(title);
+  sheet.appendRow(MANAGED_GLOBAL_STATE_HEADERS_);
+  sheet.setFrozenRows(1);
+  return sheet;
+}
+
+function managedGlobalWriteState_(sheet, state) {
+  const values = [state.entity,state.week,state.source,state.destination,state.applied,
+    state.operation ? state.pending : '',state.operation || ''];
+  if (!state.row) state.row = sheet.getLastRow()+1;
+  if (state.row > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
+  sheet.getRange(state.row,1,1,values.length).setValues([values]);
+  SpreadsheetApp.flush();
+}
+
+function managedGlobalApply_(sheet, state, desired, settings) {
+  // Save the operation ID before the network call. Centro de Cuentas uses
+  // the same ID to acknowledge a retry without charging the subaccount again.
+  const complete = () => {
+    const delta = state.pending - state.applied;
+    managedGlobalRequest_(settings, 'postEntityMovement', {
+      movementAction:delta > 0 ? 'abonar' : 'rebajar',
+      accountId:state.destination, amount:Math.abs(delta)/100,
+      operationId:state.operation, reference:'Flotilla · '+state.week,
+      note:'Distribución de cuotas · '+state.source
+    });
+    state.applied = state.pending;
+    state.operation = '';
+    managedGlobalWriteState_(sheet, state);
+  };
+  if (state.operation) complete();
+  if (desired === state.applied) return;
+  state.pending = desired;
+  state.operation = 'FLOTILLA_ENT_'+Utilities.getUuid();
+  managedGlobalWriteState_(sheet, state);
+  complete();
+}
+
+function managedGlobalDestinations_(main, entity) {
+  const result = new Map();
+  centralActiveMappingsForManaged_(main, entity).forEach(row => {
+    const key = String(row.CuentaID || '').trim();
+    const id = String(row.CentralAccountID || '').trim().toLowerCase();
+    if (!key || !id) return;
+    if (!result.has(key)) result.set(key, []);
+    const dest = result.get(key);
+    if (!dest.includes(id)) dest.push(id);
+  });
+  return result;
+}
+
+function centralActiveMappingsForManaged_(main, entity) {
+  return sheetObjects_(main.getSheetByName('Central_Map')).filter(row =>
+    bool_(row.Activo) && String(row.SyncKey || '').startsWith(entity+':') &&
+    String(row.Modo || '').toUpperCase() === 'ENTIDAD');
+}
+
 function managedGlobalSync_(main, entity, weeks, settings) {
-  const pendingKey = MANAGED_GLOBAL_PENDING_ + ':' + settings.id + ':' + entity;
+  const pendingKey = 'FLOTILLA_CENTRO_PENDIENTE:'+settings.url+':'+entity;
   const pending = new Set(JSON.parse(props_().getProperty(pendingKey) || '[]'));
   weeks.filter(Boolean).forEach(week => pending.add(week));
   if (pending.size) props_().setProperty(pendingKey, JSON.stringify([...pending]));
 
-  SpreadsheetApp.flush();
+  const sheet = managedGlobalStateSheet_(main);
+  const statesByWeek = new Map();
+  const stateRows = sheet.getLastRow() > 1
+    ? sheet.getRange(2,1,sheet.getLastRow()-1,MANAGED_GLOBAL_STATE_HEADERS_.length).getValues() : [];
+  stateRows.forEach(([owner, date, source, destination, applied, target, operation], i) => {
+    if (owner !== entity) return;
+    const week = ymd_(date);
+    const state = {row:i+2,entity,week,source:String(source),
+      destination:String(destination),applied:num_(applied),
+      pending:num_(target),operation:String(operation || '')};
+    if (!statesByWeek.has(week)) statesByWeek.set(week, new Map());
+    statesByWeek.get(week).set(state.source+'|'+state.destination, state);
+    if (state.operation) pending.add(week);
+  });
+
   const vehicles = sheetObjects_(main.getSheetByName('Vehiculos')).filter(v => managedEntity_(v) === entity);
   const ids = new Set(vehicles.map(v => String(v.VehicleID)));
   const activeVehicles = vehicles.filter(v => !['FINALIZADO','CANCELADO'].includes(v.OperacionEstado || 'ACTIVO'));
@@ -848,94 +954,76 @@ function managedGlobalSync_(main, entity, weeks, settings) {
   const enabled = accounts.filter(a => String(a.Activa).toUpperCase() !== 'FALSE');
   const names = new Map(accounts.map(a => [String(a.CuentaID), String(a.Nombre || a.CuentaID)]));
   names.set('__sin_asignar', 'Sin asignar');
-  const paymentsByWeek = new Map();
+  const mappings = managedGlobalDestinations_(main, entity);
+  const cashByWeek = new Map();
   sheetObjects_(main.getSheetByName('Pagos_Reales')).forEach(p => {
     if (!ids.has(String(p.VehicleID))) return;
     const allocation = centralPaymentDistribution_(p.FechaProgramada, p.FechaReal || p.CreatedAt);
     if (!allocation.weekDate) return;
-    const cash = paymentsByWeek.get(allocation.weekDate) || {
+    const cash = cashByWeek.get(allocation.weekDate) || {
       before:{operational:0,debtRecovery:0}, total:{operational:0,debtRecovery:0}, included:false
     };
     const key = allocation.debtRecovery ? 'debtRecovery' : 'operational';
     const cents = Math.round(num_(p.MontoRecibido) * 100);
-    const registeredAt = new Date(p.CreatedAt || p.FechaReal).getTime();
     cash.total[key] += cents;
-    if (registeredAt >= settings.start) cash.included = true;
+    if (new Date(p.CreatedAt || p.FechaReal).getTime() >= settings.start) cash.included = true;
     else cash.before[key] += cents;
-    paymentsByWeek.set(allocation.weekDate, cash);
+    cashByWeek.set(allocation.weekDate, cash);
+    if (cash.included && !statesByWeek.has(allocation.weekDate)) pending.add(allocation.weekDate);
   });
 
-  const destination = SpreadsheetApp.openById(settings.id);
-  const sheet = managedGlobalSheet_(destination, entity);
-  const oldHeight = Math.max(0, sheet.getLastRow() - 2);
-  const byWeek = new Map();
-  if (oldHeight) {
-    sheet.getRange(3,5,oldHeight,4).getValues().forEach(row => {
-      const week = ymd_(row[0]);
-      if (!week) return;
-      if (!byWeek.has(week)) byWeek.set(week, []);
-      byWeek.get(week).push([week, String(row[1]), num_(row[2]), String(row[3])]);
-    });
-  }
-  // A manual refresh also recovers weeks missing entirely after a failed write.
-  paymentsByWeek.forEach((cash, week) => {
-    if (cash.included && !byWeek.has(week)) pending.add(week);
-  });
   const plans = pending.size ? sheetObjects_(main.getSheetByName('Plan_Pagos')) : [];
+  const errors = new Set();
   pending.forEach(week => {
-    const cash = paymentsByWeek.get(week);
-    if (!cash?.included) {
-      byWeek.delete(week);
-      return;
+    let incomplete = false;
+    const states = statesByWeek.get(week) || new Map();
+    const desired = new Map();
+    const cash = cashByWeek.get(week);
+    if (cash?.included) {
+      const applicable = enabled.filter(a =>
+        (!a.VigenteDesde || week >= ymd_(a.VigenteDesde)) &&
+        (!a.VigenteHasta || week <= ymd_(a.VigenteHasta)));
+      const iva = Math.round(centralScheduledRows_(activeVehicles, plans, week).reduce((sum,row) => sum + row.iva, 0) * 100);
+      const before = managedGlobalAllocated_(applicable, iva, week, cash.before);
+      const total = managedGlobalAllocated_(applicable, iva, week, cash.total);
+      total.forEach((cents,source) => {
+        const delta = cents - (before.get(source) || 0);
+        if (!delta) return;
+        const dest = mappings.get(source);
+        if (!dest?.length) {
+          errors.add('Falta destino para '+(names.get(source) || source)+'.');
+          incomplete = true;
+          return;
+        }
+        // A common budget for several vehicles is divided equally, to the cent.
+        dest.forEach((destination,i) => {
+          const key = source+'|'+destination;
+          const share = Math.floor(delta/dest.length) + (i < delta%dest.length ? 1 : 0);
+          desired.set(key, share);
+          if (!states.has(key)) states.set(key, {entity,week,source,destination,applied:0});
+        });
+      });
     }
-    const applicable = enabled.filter(a =>
-      (!a.VigenteDesde || week >= ymd_(a.VigenteDesde)) &&
-      (!a.VigenteHasta || week <= ymd_(a.VigenteHasta)));
-    const iva = Math.round(centralScheduledRows_(activeVehicles, plans, week).reduce((sum,row) => sum + row.iva, 0) * 100);
-    const before = managedGlobalAllocated_(applicable, iva, week, cash.before);
-    const total = managedGlobalAllocated_(applicable, iva, week, cash.total);
-    const detail = [...total].map(([id, cents]) => [week, names.get(id) || id, (cents - (before.get(id) || 0)) / 100, id])
-      .filter(row => row[2] !== 0);
-    if (detail.length) byWeek.set(week, detail);
-    else byWeek.delete(week);
+
+    states.forEach((state,key) => {
+      // A removed mapping needs review before affecting a historical subaccount.
+      if (!mappings.get(state.source)?.includes(state.destination) && cash?.included) {
+        incomplete = true;
+        errors.add('Revisá el enlace de '+(names.get(state.source) || state.source)+' con '+state.destination+'.');
+        return;
+      }
+      try {
+        managedGlobalApply_(sheet, state, desired.get(key) || 0, settings);
+      } catch (error) {
+        incomplete = true;
+        errors.add((names.get(state.source) || state.source)+' → '+state.destination+': '+error.message);
+      }
+    });
+    if (!incomplete) pending.delete(week);
   });
 
-  const details = [...byWeek.keys()].sort().reverse().flatMap(week => byWeek.get(week));
-  const balances = new Map(enabled.map(a => [String(a.CuentaID), 0]));
-  details.forEach(row => balances.set(row[3], (balances.get(row[3]) || 0) + Math.round(row[2] * 100)));
-  const summary = [...balances].map(([id, cents]) => [names.get(id) || details.find(r => r[3] === id)?.[1] || id, cents / 100, id]);
-  const height = Math.max(oldHeight, details.length, summary.length);
-  if (height) {
-    if (height + 2 > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), height + 2 - sheet.getMaxRows());
-    const cells = Array.from({length:height}, (_, index) => {
-      const row = (summary[index] || ['','','']).concat([''], details[index] || ['','','','']);
-      return row.map(value => typeof value === 'string' && value.startsWith('=') ? "'" + value : value);
-    });
-    sheet.getRange(3,1,height,8).setValues(cells);
-    sheet.getRange(3,2,height,1).setNumberFormat('"₡"#,##0.00');
-    sheet.getRange(3,7,height,1).setNumberFormat('"₡"#,##0.00');
-  }
-  SpreadsheetApp.flush();
-  props_().deleteProperty(pendingKey);
-  return {ok:true, entity, url:destination.getUrl() + '#gid=' + sheet.getSheetId()};
-}
-
-function managedGlobalSheet_(destination, entity) {
-  const name = MANAGED_GLOBAL_TABS_[entity];
-  const existing = destination.getSheetByName(name);
-  const sheet = existing || destination.insertSheet(name);
-  const headers = sheet.getRange(2,1,1,8);
-  if (sheet.getLastRow()) {
-    if (headers.getValues()[0].join('|') !== MANAGED_GLOBAL_HEADERS_.join('|')) {
-      throw new Error('La pestaña '+name+' existe con otra estructura.');
-    }
-    return sheet;
-  }
-  sheet.getRange(1,1,2,8).setValues([
-    ['Asignaciones desde el inicio del enlace','','','','Detalle por semana','','',''],
-    MANAGED_GLOBAL_HEADERS_
-  ]).setBackground('#f1f3f4').setFontWeight('bold');
-  sheet.setFrozenRows(2);
-  [230,165,220,30,105,230,140,220].forEach((width,i) => sheet.setColumnWidth(i+1,width));
-  return sheet;
+  if (pending.size) props_().setProperty(pendingKey, JSON.stringify([...pending]));
+  else props_().deleteProperty(pendingKey);
+  if (errors.size) return {ok:false,entity,message:'Hay aportes pendientes en Centro de Cuentas.',detail:[...errors].join(' ')};
+  return {ok:true,entity,url:'https://docs.google.com/spreadsheets/d/'+GLOBAL_ACCOUNTS_SPREADSHEET_ID_+'/edit'};
 }
