@@ -40,6 +40,7 @@ function doPost(e) {
       case 'syncGlobalAccount': result = protected_(body, syncCentralAction_); break;
       case 'getGlobalFundingStatus': result = protected_(body, globalFundingStatusAction_); break;
       case 'syncManagedGlobal': result = protected_(body, managedGlobalAction_); break;
+      case 'syncManagedPayment': result = protected_(body, managedGlobalPaymentAction_); break;
       default: result = {ok:false, message:'Acción no válida'};
     }
     return json_(result);
@@ -211,7 +212,7 @@ function reducirSesionesFlotillaACinco() {
 function protected_(body,handler){
   const device = safeDevice_(body.deviceId);
   if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
-  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
+  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal','syncManagedPayment'].includes(String(body.action))) {
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
     try{return handler(body,device);}finally{lock.releaseLock();}

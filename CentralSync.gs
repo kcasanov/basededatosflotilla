@@ -779,7 +779,28 @@ function managedGlobalAction_(body) {
   return managedGlobalSyncSafe_(SpreadsheetApp.openById(mainSpreadsheetId_()), entity, [], true);
 }
 
-function managedGlobalSyncSafe_(main, entity, weeks, manual) {
+function managedGlobalPaymentAction_(body, device) {
+  const paymentId = String(body.pagoId || '').trim();
+  if (!paymentId) return {ok:false, message:'Seleccioná un abono.'};
+  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
+  const sheet = main.getSheetByName('Pagos_Reales');
+  const rows = sheet.getDataRange().getValues();
+  const headers = rows[0].map(String);
+  const idColumn = headers.indexOf('PagoID');
+  const rowIndex = rows.findIndex((row, i) => i > 0 && String(row[idColumn]) === paymentId);
+  if (rowIndex < 0) return {ok:false, message:'El abono ya no existe en Flotilla.'};
+  const payment = Object.fromEntries(headers.map((header,i) => [header,rows[rowIndex][i]]));
+  const entity = managedEntity_(vehicleObjectById_(String(payment.VehicleID || '')));
+  if (!entity || String(payment.Origen || 'MANUAL').toUpperCase() !== 'MANUAL') {
+    return {ok:false, message:'Seleccioná un abono manual de Cata o Sociedad.'};
+  }
+  const week = managedGlobalWeek_(payment);
+  if (!week) return {ok:false, message:'El abono no tiene una semana válida.'};
+  return managedGlobalSyncSafe_(main, entity, [week], false,
+    {sheet, row:rowIndex+1, headers, payment, device});
+}
+
+function managedGlobalSyncSafe_(main, entity, weeks, manual, selectedPayment) {
   if (!entity) return null;
   const errorResult = (message, detail) => ({ok:false, entity, message, detail});
   try {
@@ -795,6 +816,20 @@ function managedGlobalSyncSafe_(main, entity, weeks, manual) {
     }
     settings.start = new Date(start).getTime();
     if (!Number.isFinite(settings.start)) throw new Error('La fecha de inicio del enlace no es válida.');
+    if (selectedPayment && managedGlobalRegisteredAt_(selectedPayment.payment) < settings.start) {
+      const {sheet, row, headers, payment, device} = selectedPayment;
+      let column = headers.indexOf('IncluirCentral') + 1;
+      if (!column) {
+        column = headers.length + 1;
+        if (column > sheet.getMaxColumns()) sheet.insertColumnAfter(sheet.getMaxColumns());
+        sheet.getRange(1,column).setValue('IncluirCentral');
+      }
+      if (!bool_(payment.IncluirCentral)) {
+        sheet.getRange(row,column).setValue(true);
+        SpreadsheetApp.flush();
+        log_('PAGO',payment.PagoID,'INCLUDE_MANAGED_GLOBAL','Incluir abono manual en Centro de Cuentas',device);
+      }
+    }
     return managedGlobalSync_(main, entity, weeks, settings);
   } catch (error) {
     const detail = String(error && error.message || error);
@@ -963,6 +998,11 @@ function centralActiveMappingsForManaged_(main, entity) {
     String(row.Modo || '').toUpperCase() === 'ENTIDAD');
 }
 
+function managedGlobalRegisteredAt_(payment) {
+  const created = new Date(payment.CreatedAt || payment.FechaReal).getTime();
+  return Number.isFinite(created) ? created : 0;
+}
+
 function managedGlobalSync_(main, entity, weeks, settings) {
   const pendingKey = 'FLOTILLA_CENTRO_PENDIENTE:'+settings.url+':'+entity;
   const pending = new Set(JSON.parse(props_().getProperty(pendingKey) || '[]'));
@@ -1003,7 +1043,7 @@ function managedGlobalSync_(main, entity, weeks, settings) {
     const key = allocation.debtRecovery ? 'debtRecovery' : 'operational';
     const cents = Math.round(num_(p.MontoRecibido) * 100);
     cash.total[key] += cents;
-    if (new Date(p.CreatedAt || p.FechaReal).getTime() >= settings.start) cash.included = true;
+    if (bool_(p.IncluirCentral) || managedGlobalRegisteredAt_(p) >= settings.start) cash.included = true;
     else cash.before[key] += cents;
     cashByWeek.set(allocation.weekDate, cash);
     if (cash.included && !statesByWeek.has(allocation.weekDate)) pending.add(allocation.weekDate);
