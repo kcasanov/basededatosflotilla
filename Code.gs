@@ -34,6 +34,7 @@ function doPost(e) {
       case 'bootstrap': result = protected_(body, bootstrap_); break;
       case 'markPayment': result = protected_(body, markPayment_); break;
       case 'unmarkPayment': result = protected_(body, unmarkPayment_); break;
+      case 'reverseUberWeek': result = protected_(body, reverseUberWeek_); break;
       case 'createVehicle': result = protected_(body, createVehicle_); break;
       case 'updateVehicleConfig': result = protected_(body, updateVehicleConfig_); break;
       case 'updateAccount': result = protected_(body, updateAccount_); break;
@@ -217,7 +218,7 @@ function reducirSesionesFlotillaACinco() {
 function protected_(body,handler){
   const device = safeDevice_(body.deviceId);
   if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
-  if (['markPayment','unmarkPayment','saveUberWeek','editDannyQuota','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
+  if (['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
     try{return handler(body,device);}finally{lock.releaseLock();}
@@ -229,7 +230,7 @@ function bootstrap_(){
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_());
   let dannyPlan = null;
   try { dannyPlan = dannyPlanRows_().rows; } catch (error) { console.warn('Plan Danny: '+error.message); }
-  return{ok:true,dannyPlan,capabilities:{safeUber:true,editDannyQuota:!!dannyPlan?.length,specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:globalSyncReady_()},vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),accounts:sheetObjects_(ss.getSheetByName('Cuentas')),payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
+  return{ok:true,dannyPlan,capabilities:{safeUber:true,reverseUberWeek:true,editDannyQuota:!!dannyPlan?.length,specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:globalSyncReady_()},vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),accounts:sheetObjects_(ss.getSheetByName('Cuentas')),payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
 }
 
 function markPayment_(body,device){
@@ -305,6 +306,7 @@ function unmarkPayment_(body,device){
         [managedGlobalWeek_({FechaProgramada:date, FechaReal:realDate, CreatedAt:data[r][9]})]);
       return{
         ok:true,
+        reversals:[audit],
         globalDistribution,
         globalAdjustment:globalAdjustment,
         warning:globalAdjustment&&globalAdjustment.ok===false
@@ -313,7 +315,9 @@ function unmarkPayment_(body,device){
       };
     }
   }
-  return{ok:false,message:'Pago no encontrado.'};
+  const already = reversedPayments_(ss).find(r=>r.pagoId===pagoId && r.origin==='MANUAL');
+  return already ? {ok:true,alreadyReversed:true,reversals:[already]} :
+    {ok:false,notFound:true,message:'Pago no encontrado. Se actualizará el historial.'};
 }
 
 function createVehicle_(body,device){
@@ -661,7 +665,7 @@ function saveUberWeekCore_(body,device,originalPayment){
   log_('UBER',uberId,'SAVE_WEEK',JSON.stringify({vehicleId:vehicleId,date:targetDate,rawAvailable:rawAvailable,carryIn:carryIn,allocations:allocations,unapplied:available}),device);
   return{ok:true,uberSemanaId:uberId,week:week,carryIn:carryIn,reimbursementsTotal:reimbursements,saldoSemana:saldoSemana,rawAvailable:rawAvailable,allocations:allocations,unapplied:available,targetReceived:targetReceived,targetPending:targetState==='PAGADA'||quota-targetReceived<=PAYMENT_TOLERANCE_CRC_?0:Math.max(0,quota-targetReceived),targetState:targetState};
 }
-function removeUberRun_(main,uberId){
+function removeUberRun_(main,uberId,updatePlan=true){
   const pay=main.getSheetByName('Pagos_Reales'),pv=pay.getDataRange().getValues(),ph=pv[0].map(String),uIdx=ph.indexOf('UberSemanaID'),affected=[];
   if(uIdx>=0)for(let r=pv.length-1;r>=1;r--)if(String(pv[r][uIdx])===uberId){
     affected.push({vehicleId:String(pv[r][2]||''),date:ymd_(pv[r][3]),expected:num_(pv[r][5])});
@@ -669,8 +673,113 @@ function removeUberRun_(main,uberId){
   }
   const ush=main.getSheetByName('Uber_Semanas');
   if(ush){const uv=ush.getDataRange().getValues();for(let r=uv.length-1;r>=1;r--)if(String(uv[r][0])===uberId)ush.deleteRow(r+1);}
-  affected.forEach(a=>syncLegacyStatusForPayment_(a.vehicleId,a.date,a.expected));
+  if(updatePlan)affected.forEach(a=>syncLegacyStatusForPayment_(a.vehicleId,a.date,a.expected));
   return affected;
+}
+
+
+function reverseUberWeek_(body, device) {
+  const pagoId = String(body.pagoId||''), runId = String(body.uberSemanaId||'');
+  if (!pagoId || !runId) return {ok:false,message:'Seleccioná el pago de Uber que querés reversar.'};
+  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
+  const paymentSheet = main.getSheetByName('Pagos_Reales'), weeksSheet = main.getSheetByName('Uber_Semanas');
+  const history = main.getSheetByName('Historial');
+  const allPayments = sheetObjects_(paymentSheet);
+  const payment = allPayments.find(row=>String(row.PagoID)===pagoId && String(row.UberSemanaID)===runId && String(row.Origen).toUpperCase()==='UBER');
+  if (!payment) {
+    const reversed = reversedPayments_(main).find(row=>row.pagoId===pagoId && row.uberSemanaId===runId);
+    return reversed ? {ok:true,alreadyReversed:true,reversals:[reversed],uberSemanaId:runId} :
+      {ok:false,notFound:true,message:'No se encontró ese pago de Uber. Se actualizará el historial.'};
+  }
+
+  const vehicleId = String(payment.VehicleID), vehicle = vehicleObjectById_(vehicleId);
+  const related = sheetObjects_(weeksSheet).filter(row=>String(row.VehicleID)===vehicleId)
+    .sort((a,b)=>ymd_(a.FechaProgramada).localeCompare(ymd_(b.FechaProgramada)));
+  const run = related.find(row=>String(row.UberSemanaID)===runId);
+  if (!run || !vehicle || !bool_(vehicle.PlanIntegracionActiva) || String(vehicle.TipoCobro).toUpperCase()!=='UBER') {
+    return {ok:false,message:'No se encontró la liquidación de Uber y su plan activo.'};
+  }
+  if (run !== related[related.length-1]) return {ok:false,message:'Solo se puede reversar la liquidación de Uber más reciente de este vehículo.'};
+  const date = ymd_(run.FechaProgramada), previous = related[related.length-2];
+  const allocations = allPayments.filter(row=>String(row.UberSemanaID)===runId);
+  if (allocations.some(row=>String(row.VehicleID)!==vehicleId || String(row.Origen).toUpperCase()!=='UBER')) {
+    return {ok:false,message:'La liquidación contiene movimientos que requieren revisión.'};
+  }
+  const tab = SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
+  if (!tab || tab.getLastRow()<9) return {ok:false,message:'No se encontró la pestaña del plan de pagos.'};
+  const stateColumn = tab.getRange(8,1,1,Math.min(tab.getLastColumn(),26)).getDisplayValues()[0]
+    .findIndex(value=>String(value).trim().toLowerCase()==='estado')+1;
+  if (!stateColumn) return {ok:false,message:'Falta la columna Estado en el plan de pagos.'};
+  const affectedDates = new Set(allocations.map(row=>ymd_(row.FechaProgramada)));
+  const plan = legacyObligationsTo_(tab,date).filter(row=>affectedDates.has(row.date));
+  if (plan.length!==affectedDates.size) return {ok:false,message:'No se encontraron todas las cuotas aplicadas por Uber en el plan.'};
+
+  const retained = new Map();
+  allPayments.forEach(row=>{
+    if (String(row.VehicleID)!==vehicleId || String(row.UberSemanaID)===runId) return;
+    const paidDate = ymd_(row.FechaProgramada);
+    retained.set(paidDate,(retained.get(paidDate)||0)+num_(row.MontoRecibido));
+  });
+  const now = new Date(), entity = String(vehicle.Entidad||'PERSONAL').toUpperCase();
+  const reversals = allocations.map(row=>({
+    key:vehicleId+'|'+ymd_(row.FechaProgramada),pagoId:String(row.PagoID),amount:num_(row.MontoRecibido),
+    date:ymd_(row.FechaReal||row.CreatedAt),origin:'UBER',createdAt:now.toISOString(),reversed:true,uberSemanaId:runId,entity
+  }));
+  const backs = [paymentSheet,weeksSheet,history].map(backupSheet_);
+  const summary = tab.getRange('B2:B5'), summaryFormulas = summary.getFormulas();
+  const oldSummary = summary.getValues().map((row,i)=>[summaryFormulas[i][0]||row[0]]);
+  const oldStates = plan.map(row=>{
+    const range = tab.getRange(row.row,stateColumn);
+    return {range,value:range.getFormula()||range.getValue()};
+  });
+  try {
+    removeUberRun_(main,runId,false);
+    plan.forEach((row,i)=>{
+      const expected = vehicleId===DANNY_VEHICLE_ID_ && row.hasAmount ? row.amount : row.amount||num_(vehicle.CuotaSemanal);
+      oldStates[i].range.setValue((retained.get(row.date)||0)>=expected-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente');
+    });
+    summary.setValues(previous
+      ? [[num_(previous.GananciasTotales)],[num_(previous.ReembolsosTotal)],[num_(previous.EfectivoChofer)],[num_(previous.Cuota)]]
+      : [[0],[0],[0],[num_(run.Cuota)]]);
+    const audit = reversals.map(row=>[Utilities.getUuid(),now,'PAGO',row.pagoId,'DELETE_PAYMENT',JSON.stringify(row),device,'AppsScript']);
+    audit.push([Utilities.getUuid(),now,'UBER',runId,'REVERSE_WEEK',JSON.stringify({vehicleId,date,pagos:reversals.map(row=>row.pagoId)}),device,'AppsScript']);
+    const firstAuditRow = history.getLastRow()+1;
+    const missingRows = firstAuditRow+audit.length-1-history.getMaxRows();
+    if (missingRows>0) history.insertRowsAfter(history.getMaxRows(),missingRows);
+    history.getRange(firstAuditRow,1,audit.length,8).setValues(audit);
+    SpreadsheetApp.flush();
+    closeUberWeeks_(main,vehicleId,affectedDates);
+    SpreadsheetApp.flush();
+  } catch (error) {
+    backs.forEach(restoreSheet_);
+    oldStates.forEach(item=>item.range.setValue(item.value));
+    summary.setValues(oldSummary);
+    SpreadsheetApp.flush();
+    return {ok:false,message:'La reversa se canceló y se restauraron los datos: '+String(error.message||error)};
+  }
+
+  const weeks = [...new Set(allocations.map(managedGlobalWeek_).filter(Boolean))];
+  const globalDistribution = managedGlobalSyncSafe_(main,managedEntity_(vehicle),weeks);
+  const globalAdjustment = {ok:true,totalRemoved:0,moved:[],errors:[]};
+  if (entity==='PERSONAL') {
+    const checked = new Set();
+    allocations.forEach(row=>{
+      const allocation = centralPaymentDistribution_(row.FechaProgramada,row.FechaReal||row.CreatedAt);
+      if (!allocation.weekDate || allocation.debtRecovery || checked.has(allocation.weekDate)) return;
+      checked.add(allocation.weekDate);
+      try {
+        const adjust = reconcileGlobalAfterPaymentReversal_(device,row.FechaProgramada,row.FechaReal||row.CreatedAt,true);
+        globalAdjustment.totalRemoved += Number(adjust.totalRemoved||0);
+        globalAdjustment.moved.push(...(adjust.moved||[]));
+        globalAdjustment.errors.push(...(adjust.errors||[]));
+      } catch (error) {
+        globalAdjustment.errors.push({cuentaId:allocation.weekDate,message:String(error.message||error)});
+      }
+    });
+    globalAdjustment.ok = !globalAdjustment.errors.length;
+  }
+  return {ok:true,reversals,globalDistribution,globalAdjustment,uberSemanaId:runId,
+    warning:globalAdjustment.ok?'':'La liquidación se reversó y quedó pendiente revisar el archivo global.'};
 }
 
 function previousCarry_(main,vehicleId,targetDate,legacySh,targetWeek){
@@ -812,12 +921,14 @@ function reversedPayments_(ss){
   const sh=ss.getSheetByName('Historial');if(!sh)return[];
   return sh.getDataRange().getValues().slice(1).filter(r=>String(r[4])==='DELETE_PAYMENT').map(r=>{try{return JSON.parse(r[5]);}catch(e){return null;}}).filter(r=>r&&r.key&&r.reversed);
 }
-function closeUberWeeks_(main,vehicleId){
+function closeUberWeeks_(main,vehicleId,affectedDates){
   const sh=main.getSheetByName('Uber_Semanas'),values=sh.getDataRange().getValues(),headers=values[0].map(String),stateIdx=headers.indexOf('Estado');
   if(stateIdx<0)return;
   for(let i=1;i<values.length;i++){
     if(String(values[i][1])!==vehicleId)continue;
-    const date=ymd_(values[i][4]),quota=num_(values[i][11]),received=sumReceived_(main,vehicleId,date);
+    const date=ymd_(values[i][4]);
+    if(affectedDates&&!affectedDates.has(date))continue;
+    const quota=num_(values[i][11]),received=sumReceived_(main,vehicleId,date);
     const vehicle=vehicleObjectById_(vehicleId),tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
     const plan=legacyObligationsTo_(tab,date).find(r=>r.date===date);
     const state=(plan&&!pendingStatus_(plan.state))||received>=quota-PAYMENT_TOLERANCE_CRC_?'PAGADA':date<operationalTuesday_()?'CERRADA_PENDIENTE':'PENDIENTE';

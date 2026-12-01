@@ -140,6 +140,7 @@ function effectivePaymentState(ev) {
   const st = getPaymentState(ev.vehicleId, ev.date);
   if (ev.vehicleId === 'morning' && (ev.date >= MORNING_MANUAL_TRACKING_FROM || st.received > 0)) return st;
   if (ev.date >= isoDate(operationalTuesday())) return st;
+  if (typeof reversedMovements !== 'undefined' && reversedMovements.some(m => m.key === paymentKey(ev.vehicleId, ev.date))) return st;
   if (ev.vehicleId === 's1' && ev.legacyState) {
     return isPendingStatus(ev.legacyState) || ev.amount <= 0
       ? st : {...st,status:'APLICADO',historicalApplied:true};

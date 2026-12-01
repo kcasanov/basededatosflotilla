@@ -132,8 +132,9 @@ function openPaymentV3(encodedKey) {
 }
 function paymentHistoryHtmlV3(key) {
   const st = paymentState[key];
-  if (!st || !Array.isArray(st.movements) || !st.movements.length) return '<div class="placeholder smallPlaceholder">Todavía no hay abonos.</div>';
-  return `<div class="movementList">${st.movements.map(m => `<div class="movementRow"><span>${fmtShort(m.date)} · ${escapeHtmlV3(m.origin || 'MANUAL')}</span><b>${money(m.amount)}</b>${movementActionsV5(m, false)}</div>`).join('')}</div>`;
+  const movements = [...(st?.movements || []), ...reversedMovements.filter(m => m.key === key)];
+  if (!movements.length) return '<div class="placeholder smallPlaceholder">Todavía no hay abonos.</div>';
+  return `<div class="movementList">${movements.map(m => `<div class="movementRow"><span>${fmtShort(m.reversed ? m.createdAt : m.date)} · ${escapeHtmlV3(m.origin || 'MANUAL')}</span><b>${money(m.amount)}</b>${movementActionsV5(m, true)}</div>`).join('')}</div>`;
 }
 function closePaymentV3() { $('paymentModal').classList.remove('show'); selectedPaymentV3 = null; }
 async function savePaymentV3() {
@@ -179,9 +180,8 @@ function reportManagedPaymentSyncV5(result) {
 }
 async function removeLastPaymentV3(encodedKey) {
   const st=paymentState[decodeURIComponent(encodedKey)];
-  const last=st?.movements?.filter(m=>String(m.origin).toUpperCase()==='MANUAL').slice(-1)[0];
-  if(!last)return alert('Corregí este movimiento desde Uber / Plan de pagos.');
-  return reverseMovement(last.pagoId);
+  const last = st?.movements?.at(-1);
+  if (last) return reverseMovement(last.pagoId);
 }
 
 function isUberV3(vehicleId) {
@@ -726,6 +726,7 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
   const SNAPSHOT_KEY_V34 = SESSION_SNAPSHOT_KEY;
   let bootstrapOverrideV34 = null;
   let backgroundRefreshRunningV34 = false;
+  let latestCoreRequestV34 = 0;
   let planBackgroundRunningV34 = false;
   let planRefreshQueuedV34 = false;
 
@@ -772,12 +773,14 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
       v.entity = String(raw.Entidad || v.entity || 'PERSONAL').toUpperCase();
     });
 
+    reversedMovements = Array.isArray(r.reversedPayments) ? r.reversedPayments : [];
+    const reversedIds = new Set(reversedMovements.map(m => m.pagoId).filter(Boolean));
     // Varios movimientos pueden pertenecer a una misma cuota.
     Object.keys(paymentState).forEach(k => delete paymentState[k]);
     (Array.isArray(r.payments) ? r.payments : []).forEach(p => {
       const date = normalizeSheetDate(p.FechaProgramada);
       const vehicleId = String(p.VehicleID || '');
-      if (!date || !vehicleId) return;
+      if (!date || !vehicleId || reversedIds.has(String(p.PagoID || ''))) return;
       const key = paymentKey(vehicleId, date);
       const current = paymentState[key] || {
         received: 0, realDate: '', status: 'Pendiente', pagoId: '', paymentIds: [], movements: [], expected: Number(p.MontoEsperado || 0)
@@ -807,7 +810,6 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
     })) : [];
 
     backendCapabilities = r.capabilities || {};
-    reversedMovements = Array.isArray(r.reversedPayments) ? r.reversedPayments : [];
     planDashboardV3 = Array.isArray(r.planCards) ? r.planCards : [];
     // Full summary refreshes in background.
     planDashboardLoadedV3 = false;
@@ -836,12 +838,12 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
     const sessionToken = sessionStorage.getItem(SESSION_KEY);
     if (!sessionToken) throw new Error('Sesión no disponible');
 
-    let r = options.snapshot || null;
-    if (!r) {
-      r = await backendNetworkV34('bootstrap', { sessionToken });
-      if (r && r.ok) saveSnapshotV34(r);
-    }
+    const request = ++latestCoreRequestV34;
+    const r = options.snapshot || await backendNetworkV34('bootstrap', { sessionToken });
+    if (request !== latestCoreRequestV34) return r;
+    if (!options.snapshot && r?.ok) saveSnapshotV34(r);
     await applyBootstrapV34(r);
+    if (!options.snapshot && backgroundRefreshRunningV34) freshnessV34('Datos actualizados ✓', 'ok');
     return r;
   };
   window.loadProductionData = loadProductionData;
@@ -887,9 +889,11 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
     const sessionToken = sessionStorage.getItem(SESSION_KEY);
     if (!sessionToken) return;
     backgroundRefreshRunningV34 = true;
+    const request = ++latestCoreRequestV34;
     freshnessV34('Actualizando datos…');
     try {
       const r = await backendNetworkV34('bootstrap', { sessionToken });
+      if (request !== latestCoreRequestV34) return;
       if (!r || !r.ok) {
         if (r && r.authRequired) {
           clearSnapshotV34();
@@ -906,7 +910,7 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
       freshnessV34('Datos actualizados ✓', 'ok');
       void refreshPlanInBackgroundV34();
     } catch (_) {
-      freshnessV34('Mostrando último dato guardado · actualización pendiente', 'error');
+      if (request === latestCoreRequestV34) freshnessV34('Mostrando último dato guardado · actualización pendiente', 'error');
     } finally {
       backgroundRefreshRunningV34 = false;
     }
@@ -1008,8 +1012,13 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
 let movementHistoryLimit = 10;
 function movementHistoryRows(entity = 'PERSONAL') {
   return [...Object.entries(paymentState).flatMap(([key,st])=>(st.movements || []).map((m,index)=>({...m,key,index}))),...reversedMovements]
-    .filter(m => contractVehicles.some(v => v.id === String(m.key || '').split('|')[0] && v.entity === entity))
+    .filter(m => m.entity ? m.entity === entity : contractVehicles.some(v => v.id === String(m.key || '').split('|')[0] && v.entity === entity))
     .sort((a,b)=>String(b.createdAt || b.date).localeCompare(String(a.createdAt || a.date)) || b.index-a.index);
+}
+
+function latestUberRunForMovementV5(movement) {
+  const run = uberWeeksV3.find(week => week.id === movement.uberSemanaId);
+  if (run && !uberWeeksV3.some(week => week.vehicleId === run.vehicleId && week.date > run.date)) return run;
 }
 
 function movementActionsV5(movement, showUber) {
@@ -1018,8 +1027,9 @@ function movementActionsV5(movement, showUber) {
   const isManual = String(movement.origin || 'MANUAL').toUpperCase() === 'MANUAL';
   if (!isManual && !showUber) return '';
   const id = escapeHtmlV3(movement.pagoId);
-  return '<button type="button" class="light miniBtn" data-payment-id="'+id+'">'+
-    (isManual ? 'Reversar' : 'Corregir desde Uber')+'</button>';
+  const canReverseUber = backendCapabilities.reverseUberWeek && latestUberRunForMovementV5(movement);
+  const label = isManual ? 'Reversar' : canReverseUber ? 'Reversar liquidación Uber' : 'Corregir desde Uber';
+  return '<button type="button" class="light miniBtn" data-payment-id="'+id+'">'+label+'</button>';
 }
 
 function bindMovementActionsV5(container) {
@@ -1045,26 +1055,68 @@ function renderMovementHistory(entity = 'PERSONAL', boxId = 'movementHistory', m
   bindMovementActionsV5(box);
   $(moreId).hidden=rows.length<=movementHistoryLimit;
 }
+function applyReversalsV5(result) {
+  const known = new Set(reversedMovements.map(m => m.pagoId));
+  for (const movement of result.reversals || []) {
+    if (!known.has(movement.pagoId)) {
+      known.add(movement.pagoId);
+      reversedMovements.push(movement);
+    }
+    const state = paymentState[movement.key];
+    if (!state?.movements) continue;
+    state.movements = state.movements.filter(m => m.pagoId !== movement.pagoId);
+    if (!state.movements.length) {
+      delete paymentState[movement.key];
+      continue;
+    }
+    const last = state.movements.at(-1);
+    state.received = state.movements.reduce((amount, m) => amount + m.amount, 0);
+    state.realDate = last.date;
+    state.pagoId = last.pagoId;
+    state.paymentIds = state.movements.map(m => m.pagoId);
+    state.status = state.received >= state.expected - .5 ? 'PAGADO' : 'PARCIAL';
+  }
+  if (result.uberSemanaId) uberWeeksV3 = uberWeeksV3.filter(week => week.id !== result.uberSemanaId);
+}
+
 async function reverseMovement(id) {
-  if(!backendCapabilities.specificManualReversal)return alert('El Apps Script activo debe actualizarse antes de reversar pagos desde este historial.');
-  const entry=Object.entries(paymentState).find(([,st])=>st.movements?.some(m=>m.pagoId===id));
-  const m=entry?.[1].movements.find(m=>m.pagoId===id); if(!m)return;
-  if(String(m.origin || 'MANUAL').toUpperCase()!=='MANUAL')return openUberFromWeekV3(entry[0].split('|')[0]);
-  if(!confirm('¿Reversar este abono específico de '+money(m.amount)+' del '+fmtShort(m.date)+'?'))return;
+  const entry = Object.entries(paymentState).find(([, st]) => st.movements?.some(m => m.pagoId === id));
+  const movement = entry?.[1].movements.find(m => m.pagoId === id);
+  if (!movement) return;
+  const isUber = String(movement.origin || 'MANUAL').toUpperCase() === 'UBER';
+  const run = isUber ? latestUberRunForMovementV5(movement) : null;
+  if (isUber && (!run || !backendCapabilities.reverseUberWeek)) return openUberFromWeekV3(entry[0].split('|')[0]);
+  if (!isUber && !backendCapabilities.specificManualReversal) {
+    return alert('Actualizá Apps Script para reversar abonos desde el historial.');
+  }
+  const question = isUber
+    ? '¿Reversar la liquidación de Uber del '+fmtShort(run.date)+'? Se anularán todos los pagos que generó esa liquidación.'
+    : '¿Reversar este abono de '+money(movement.amount)+' del '+fmtShort(movement.date)+'?';
+  if (!confirm(question)) return;
+
   try {
-    const r=await backend('unmarkPayment',{sessionToken:sessionStorage.getItem(SESSION_KEY),pagoId:id});
-    if(!r.ok)throw new Error(r.message || 'No se pudo reversar');
+    const r = await backend(isUber ? 'reverseUberWeek' : 'unmarkPayment', {
+      sessionToken: sessionStorage.getItem(SESSION_KEY), pagoId: id, uberSemanaId: run?.id
+    });
+    if (r.notFound) {
+      await loadProductionData();
+      renderAll();
+    }
+    if (!r.ok) throw new Error(r.message || 'No se pudo reversar');
     if (selectedPaymentV3) closePaymentV3();
+    applyReversalsV5(r);
+    renderAll();
     reportManagedPaymentSyncV5(r.globalDistribution);
     try {
       await loadProductionData();
       renderAll();
       window.refreshPlanInBackgroundV34?.();
     } catch (_) {
-      alert('El abono quedó reversado. Recargá para ver el saldo actualizado.');
+      alert('La reversa quedó guardada. Recargá la página para traer el resto de los datos actualizados.');
       return;
     }
-    if (r.globalDistribution?.ok) alert('Abono reversado. La distribución del archivo global quedó actualizada.');
+    if (r.alreadyReversed) return alert('La reversa ya estaba registrada. Se actualizó el historial.');
+    if (r.globalDistribution?.ok) return alert('Pago reversado. La distribución del archivo global quedó actualizada.');
     if(r.globalAdjustment?.ok===false){
       const detail=(r.globalAdjustment.errors||[]).map(x=>x.cuentaId+': '+x.message).join('\n');
       alert((r.warning||'El pago se reversó, pero quedó pendiente revisar el archivo global.')+(detail?'\n\n'+detail:''));
@@ -1078,6 +1130,8 @@ async function reverseMovement(id) {
       }else{
         alert('Pago reversado. También se descontaron '+money(r.globalAdjustment.totalRemoved)+' de los aportes autorizados del archivo global.');
       }
+    } else if (isUber && !r.globalDistribution) {
+      alert('Liquidación de Uber reversada. Se actualizaron la cuota y el historial.');
     }
   }catch(e){alert(e.message);}
 }
