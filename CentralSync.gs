@@ -776,65 +776,31 @@ function managedGlobalWeek_(payment) {
 function managedGlobalAction_(body) {
   const entity = managedEntity_({Entidad:body.entidad});
   if (!entity) return {ok:false,message:'Seleccioná Cata o Sociedad.'};
-  return managedGlobalSyncSafe_(SpreadsheetApp.openById(mainSpreadsheetId_()), entity, [], true);
+  return managedGlobalSyncSafe_(SpreadsheetApp.openById(mainSpreadsheetId_()), entity, []) ||
+    {ok:false, entity, message:'Guardá un abono para iniciar la sincronización.'};
 }
 
-function managedGlobalPaymentAction_(body, device) {
-  const paymentId = String(body.pagoId || '').trim();
-  if (!paymentId) return {ok:false, message:'Seleccioná un abono.'};
-  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
-  const sheet = main.getSheetByName('Pagos_Reales');
-  const rows = sheet.getDataRange().getValues();
-  const headers = rows[0].map(String);
-  const idColumn = headers.indexOf('PagoID');
-  const rowIndex = rows.findIndex((row, i) => i > 0 && String(row[idColumn]) === paymentId);
-  if (rowIndex < 0) return {ok:false, message:'El abono ya no existe en Flotilla.'};
-  const payment = Object.fromEntries(headers.map((header,i) => [header,rows[rowIndex][i]]));
-  const entity = managedEntity_(vehicleObjectById_(String(payment.VehicleID || '')));
-  if (!entity || String(payment.Origen || 'MANUAL').toUpperCase() !== 'MANUAL') {
-    return {ok:false, message:'Seleccioná un abono manual de Cata o Sociedad.'};
-  }
-  const week = managedGlobalWeek_(payment);
-  if (!week) return {ok:false, message:'El abono no tiene una semana válida.'};
-  return managedGlobalSyncSafe_(main, entity, [week], false,
-    {sheet, row:rowIndex+1, headers, payment, device});
-}
-
-function managedGlobalSyncSafe_(main, entity, weeks, manual, selectedPayment) {
+function managedGlobalSyncSafe_(main, entity, weeks, savedAt) {
   if (!entity) return null;
   const errorResult = (message, detail) => ({ok:false, entity, message, detail});
   try {
-    const {prefix, url, token} = managedGlobalCredentials_();
-    const settings = {url, token, owner:MANAGED_GLOBAL_OWNERS_[entity]};
+    const prefix = isTestMode_() ? 'FLOTILLA_TEST_CENTRO_' : 'FLOTILLA_CENTRO_';
     let start = props_().getProperty(prefix+'INICIO');
+    if (!start && !savedAt) return null;
     if (!start) {
-      if (!manual) return errorResult('En esta vista, usá Actualizar archivo global para activar el enlace.', 'Los pagos hechos antes de la activación no se trasladan automáticamente.');
-      // Confirm credentials before recording the cutover. Both entities share it.
-      managedGlobalRequest_(settings, 'getEntityOverview');
-      start = new Date().toISOString();
+      // Save the cutover before talking to Centro, so a failed connection
+      // cannot exclude this first abono when the sync is retried.
+      start = new Date(savedAt).toISOString();
       props_().setProperty(prefix+'INICIO', start);
     }
-    settings.start = new Date(start).getTime();
+    const {url, token} = managedGlobalCredentials_();
+    const settings = {url, token, owner:MANAGED_GLOBAL_OWNERS_[entity], start:new Date(start).getTime()};
     if (!Number.isFinite(settings.start)) throw new Error('La fecha de inicio del enlace no es válida.');
-    if (selectedPayment && managedGlobalRegisteredAt_(selectedPayment.payment) < settings.start) {
-      const {sheet, row, headers, payment, device} = selectedPayment;
-      let column = headers.indexOf('IncluirCentral') + 1;
-      if (!column) {
-        column = headers.length + 1;
-        if (column > sheet.getMaxColumns()) sheet.insertColumnAfter(sheet.getMaxColumns());
-        sheet.getRange(1,column).setValue('IncluirCentral');
-      }
-      if (!bool_(payment.IncluirCentral)) {
-        sheet.getRange(row,column).setValue(true);
-        SpreadsheetApp.flush();
-        log_('PAGO',payment.PagoID,'INCLUDE_MANAGED_GLOBAL','Incluir abono manual en Centro de Cuentas',device);
-      }
-    }
     return managedGlobalSync_(main, entity, weeks, settings);
   } catch (error) {
     const detail = String(error && error.message || error);
     log_('CENTRAL_SYNC', entity, 'MANAGED_SYNC_ERROR', detail);
-    return errorResult('La distribución quedó pendiente. Podés reintentar con Actualizar archivo global.', detail);
+    return errorResult('La distribución quedó pendiente. Se reintentará al guardar otro abono de esta vista.', detail);
   }
 }
 

@@ -40,7 +40,6 @@ function doPost(e) {
       case 'syncGlobalAccount': result = protected_(body, syncCentralAction_); break;
       case 'getGlobalFundingStatus': result = protected_(body, globalFundingStatusAction_); break;
       case 'syncManagedGlobal': result = protected_(body, managedGlobalAction_); break;
-      case 'syncManagedPayment': result = protected_(body, managedGlobalPaymentAction_); break;
       default: result = {ok:false, message:'Acción no válida'};
     }
     return json_(result);
@@ -212,7 +211,7 @@ function reducirSesionesFlotillaACinco() {
 function protected_(body,handler){
   const device = safeDevice_(body.deviceId);
   if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
-  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal','syncManagedPayment'].includes(String(body.action))) {
+  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
     try{return handler(body,device);}finally{lock.releaseLock();}
@@ -229,20 +228,37 @@ function markPayment_(body,device){
   const requested=num_(body.montoRecibido),vehicleId=String(body.vehicleId||''),date=ymd_(body.fechaProgramada),expected=num_(body.montoEsperado);
   if(requested<=0)return{ok:false,message:'El abono debe ser mayor a ₡0.'};
   if(!vehicleId||!date)return{ok:false,message:'Vehículo y fecha programada son requeridos.'};
+  const startedAt = Date.now();
   const vehicle=vehicleObjectById_(vehicleId);
+  const ss=SpreadsheetApp.openById(mainSpreadsheetId_()), sh=ss.getSheetByName('Pagos_Reales');
+  const paymentId = String(body.pagoId || '').trim();
+  if (paymentId) {
+    const existing = sheetObjects_(sh).find(payment => String(payment.PagoID) === paymentId);
+    if (existing) {
+      if (String(existing.VehicleID) !== vehicleId || ymd_(existing.FechaProgramada) !== date) {
+        return {ok:false,message:'La referencia corresponde a otra cuota. Recargá antes de continuar.'};
+      }
+      const totalReceived = sumReceived_(ss, vehicleId, date);
+      const pending = Math.max(0, expected - totalReceived);
+      const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
+        [managedGlobalWeek_(existing)], managedGlobalRegisteredAt_(existing) || startedAt);
+      return {ok:true,pagoId:paymentId,amountApplied:num_(existing.MontoRecibido),totalReceived,
+        pending:pending > PAYMENT_TOLERANCE_CRC_ ? pending : 0,status:String(existing.Estado),globalDistribution};
+    }
+  }
   if(date<operationalTuesday_()&&vehicle&&bool_(vehicle.PlanIntegracionActiva)){
     const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
     const obligation=legacyObligationsTo_(tab,date).find(r=>r.date===date);
     if(!obligation||!pendingStatus_(obligation.state))return{ok:false,message:'Esta cuota histórica no está pendiente en el plan.'};
   }
-  const ss=SpreadsheetApp.openById(mainSpreadsheetId_()),sh=ss.getSheetByName('Pagos_Reales'),already=sumReceived_(ss,vehicleId,date),remaining=expected>0?Math.max(0,expected-already):requested;
+  const already=sumReceived_(ss,vehicleId,date),remaining=expected>0?Math.max(0,expected-already):requested;
   if(expected>0&&remaining<=PAYMENT_TOLERANCE_CRC_)return{ok:false,message:'Esta cuota ya está completamente pagada.'};
-  const amount=expected>0?Math.min(requested,remaining):requested,now=new Date(),pagoId=body.pagoId||Utilities.getUuid(),after=already+amount,state=expected>0&&after>=expected-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL';
+  const amount=expected>0?Math.min(requested,remaining):requested,now=new Date(),pagoId=paymentId||Utilities.getUuid(),after=already+amount,state=expected>0&&after>=expected-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL';
   sh.appendRow([pagoId,body.planId||'',vehicleId,date,body.fechaReal||Utilities.formatDate(now,TZ,'yyyy-MM-dd'),expected,amount,state,body.nota||'',now,now,body.origen||'MANUAL',body.uberSemanaId||'']);
   syncLegacyStatusForPayment_(vehicleId,date,expected);
   log_('PAGO',pagoId,'ADD_PAYMENT',JSON.stringify({vehicleId:vehicleId,amount:amount,requested:requested,origin:body.origen||'MANUAL'}),device);
   const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
-    [managedGlobalWeek_({FechaProgramada:date, FechaReal:body.fechaReal, CreatedAt:now})]);
+    [managedGlobalWeek_({FechaProgramada:date, FechaReal:body.fechaReal, CreatedAt:now})], startedAt);
   return{ok:true,pagoId:pagoId,amountApplied:amount,totalReceived:after,pending:expected>0&&expected-after>PAYMENT_TOLERANCE_CRC_?Math.max(0,expected-after):0,status:state,globalDistribution};
 }
 function unmarkPayment_(body,device){
@@ -365,6 +381,7 @@ function getPlanDashboard_(){
 }
 
 function saveUberWeek_(body,device){
+  const startedAt = Date.now();
   const main=SpreadsheetApp.openById(mainSpreadsheetId_()),vehicleId=String(body.vehicleId||''),date=ymd_(body.fechaProgramada);
   const later=sheetObjects_(main.getSheetByName('Uber_Semanas')).filter(r=>String(r.VehicleID)===vehicleId&&ymd_(r.FechaProgramada)>date).sort((a,b)=>ymd_(a.FechaProgramada).localeCompare(ymd_(b.FechaProgramada)));
   // Validate before removing any previous allocation.
@@ -399,7 +416,7 @@ function saveUberWeek_(body,device){
     closeUberWeeks_(main,vehicleId);
     if (entity) {
       const weeks = originalPayments.concat(affectedPayments()).map(managedGlobalWeek_);
-      result.globalDistribution = managedGlobalSyncSafe_(main, entity, weeks);
+      result.globalDistribution = managedGlobalSyncSafe_(main, entity, weeks, startedAt);
     }
     return result;
   } catch(err) {

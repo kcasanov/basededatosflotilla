@@ -131,8 +131,7 @@ function openPaymentV3(encodedKey) {
 function paymentHistoryHtmlV3(key) {
   const st = paymentState[key];
   if (!st || !Array.isArray(st.movements) || !st.movements.length) return '<div class="placeholder smallPlaceholder">Todavía no hay abonos.</div>';
-  const vehicle = contractVehicles.find(v => v.id === key.split('|')[0]);
-  return `<div class="movementList">${st.movements.map(m => `<div class="movementRow"><span>${fmtShort(m.date)} · ${escapeHtmlV3(m.origin || 'MANUAL')}</span><b>${money(m.amount)}</b>${movementActionsV5(m, vehicle?.entity, false)}</div>`).join('')}</div>`;
+  return `<div class="movementList">${st.movements.map(m => `<div class="movementRow"><span>${fmtShort(m.date)} · ${escapeHtmlV3(m.origin || 'MANUAL')}</span><b>${money(m.amount)}</b>${movementActionsV5(m, false)}</div>`).join('')}</div>`;
 }
 function closePaymentV3() { $('paymentModal').classList.remove('show'); selectedPaymentV3 = null; }
 async function savePaymentV3() {
@@ -143,6 +142,7 @@ async function savePaymentV3() {
   if (pending <= .5) return alert('Esta cuota ya está completamente pagada (redondeada al colón).');
   // Permitir redondear hacia arriba a colones. El backend aplica solo el saldo real.
   if (amount > Math.ceil(pending) + .01) return alert(`El máximo que falta de esta cuota es ${money(Math.ceil(pending))}. Si existe dinero adicional, registralo en la siguiente semana correspondiente.`);
+  row.pendingPaymentId ||= crypto.randomUUID();
   $('savePaymentButton').disabled = true;
   const realDate = isoDate(crTodayUTC());
   const fundingWeek = paymentDistributionForMovement(row.date, realDate);
@@ -151,15 +151,22 @@ async function savePaymentV3() {
   try {
     const after = st.received + amount;
     const res = await backend('markPayment', {
-      sessionToken: sessionStorage.getItem(SESSION_KEY), planId: row.planId || row.key, vehicleId: row.vehicleId,
+      sessionToken: sessionStorage.getItem(SESSION_KEY), pagoId: row.pendingPaymentId, planId: row.planId || row.key, vehicleId: row.vehicleId,
       fechaProgramada: row.date, fechaReal: realDate, montoEsperado: row.amount, montoRecibido: amount,
       estado: after >= row.amount - .5 ? 'PAGADO' : 'PARCIAL', nota: $('paymentNote').value.trim(), origen: 'MANUAL'
     });
     if (!res.ok) throw new Error(res.message || 'No se pudo registrar el abono');
-    closePaymentV3(); await loadProductionData(); renderAll();
-    window.refreshPlanInBackgroundV34?.();
-    if (paymentIsPersonal) await offerCentralFunding(beforeCentral, fundingTuesday);
+    closePaymentV3();
     reportManagedPaymentSyncV5(res.globalDistribution);
+    try {
+      await loadProductionData();
+      renderAll();
+      window.refreshPlanInBackgroundV34?.();
+    } catch (_) {
+      alert('El abono quedó guardado. Recargá para ver la cuota actualizada.');
+      return;
+    }
+    if (paymentIsPersonal) await offerCentralFunding(beforeCentral, fundingTuesday);
   } catch (e) { alert(e.message || 'Error registrando el abono'); }
   finally { $('savePaymentButton').disabled = false; }
 }
@@ -895,50 +902,25 @@ function movementHistoryRows(entity = 'PERSONAL') {
     .sort((a,b)=>String(b.createdAt || b.date).localeCompare(String(a.createdAt || a.date)) || b.index-a.index);
 }
 
-function movementActionsV5(movement, entity, showUber) {
+function movementActionsV5(movement, showUber) {
   if (movement.reversed) return '<span>Reversado</span>';
   if (!movement.pagoId) return '';
   const isManual = String(movement.origin || 'MANUAL').toUpperCase() === 'MANUAL';
   if (!isManual && !showUber) return '';
   const id = escapeHtmlV3(movement.pagoId);
-  const reverse = '<button type="button" class="light miniBtn" data-payment-id="'+id+'">'+
+  return '<button type="button" class="light miniBtn" data-payment-id="'+id+'">'+
     (isManual ? 'Reversar' : 'Corregir desde Uber')+'</button>';
-  const sync = isManual && ['CATA','NEGOCIO'].includes(entity)
-    ? ' <button type="button" class="light miniBtn" data-sync-payment-id="'+id+'">Enviar al archivo global</button>' : '';
-  return reverse + sync;
-}
-
-function findManualMovementV5(id) {
-  const entry = Object.entries(paymentState).find(([,state])=>state.movements?.some(m=>m.pagoId===id));
-  if (!entry) return null;
-  return {movement:entry[1].movements.find(m=>m.pagoId===id), vehicleId:entry[0].split('|')[0]};
-}
-
-async function sendExistingPaymentV5(id) {
-  const payment = findManualMovementV5(id);
-  if (!payment || String(payment.movement.origin || 'MANUAL').toUpperCase() !== 'MANUAL') return;
-  const vehicle = contractVehicles.find(v=>v.id===payment.vehicleId);
-  if (!vehicle || !['CATA','NEGOCIO'].includes(vehicle.entity)) return;
-  if (!confirm('¿Sincronizar el abono guardado de '+money(payment.movement.amount)+' de '+vehicle.name+
-      '? Si ya lo ingresaste manualmente en Centro de Cuentas, cancelá.')) return;
-  try {
-    const result = await backend('syncManagedPayment', {sessionToken:sessionStorage.getItem(SESSION_KEY),pagoId:id});
-    if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(result);
-    if (!result.ok) throw new Error([result.message,result.detail].filter(Boolean).join('\n'));
-    alert('Sincronización completada. Revisá los aportes en Centro de Cuentas.');
-  } catch (error) { alert(error.message || 'No se pudo sincronizar el abono.'); }
 }
 
 function bindMovementActionsV5(container) {
   if (!container || container.dataset.actionsBound) return;
   container.dataset.actionsBound = '1';
   container.addEventListener('click', async event => {
-    const button = event.target.closest('[data-payment-id], [data-sync-payment-id]');
+    const button = event.target.closest('[data-payment-id]');
     if (!button || button.disabled) return;
     button.disabled = true;
     try {
-      if (button.dataset.syncPaymentId) await sendExistingPaymentV5(button.dataset.syncPaymentId);
-      else await reverseMovement(button.dataset.paymentId);
+      await reverseMovement(button.dataset.paymentId);
     } finally { button.disabled = false; }
   });
 }
@@ -948,7 +930,7 @@ function renderMovementHistory(entity = 'PERSONAL', boxId = 'movementHistory', m
   const rows=movementHistoryRows(entity);
   box.innerHTML=rows.slice(0,movementHistoryLimit).map(m=>{
     const vehicleId=m.key.split('|')[0],v=contractVehicles.find(v=>v.id===vehicleId);
-    return '<tr><td>'+escapeHtmlV3(v?.name || vehicleId)+'</td><td>'+fmtShort(m.reversed ? m.createdAt : m.date || m.createdAt)+'</td><td>'+fmtShort(m.key.split('|')[1])+'</td><td><b>'+money(m.amount)+'</b></td><td>'+movementActionsV5(m, entity, entity==='PERSONAL')+'</td></tr>';
+    return '<tr><td>'+escapeHtmlV3(v?.name || vehicleId)+'</td><td>'+fmtShort(m.reversed ? m.createdAt : m.date || m.createdAt)+'</td><td>'+fmtShort(m.key.split('|')[1])+'</td><td><b>'+money(m.amount)+'</b></td><td>'+movementActionsV5(m, entity==='PERSONAL')+'</td></tr>';
   }).join('') || '<tr><td colspan="5">No hay movimientos.</td></tr>';
   bindMovementActionsV5(box);
   $(moreId).hidden=rows.length<=movementHistoryLimit;
