@@ -90,7 +90,7 @@ renderWeek = function () {
   const rows = rowsForCurrentWeek();
   $('weeklyIncomeBody').innerHTML = rows.length ? rows.map(r => {
     const s = paymentStatusV3(r);
-    const label = r.historicalApplied ? 'Aplicado' : s.paid ? 'Pagado' : s.partial ? 'Parcial' : 'Pendiente';
+    const label = r.amount === 0 ? 'Sin cobro' : r.historicalApplied ? 'Aplicado' : s.paid ? 'Pagado' : s.partial ? 'Parcial' : 'Pendiente';
     return `<tr>
       <td><span class="statuspill ${s.paid ? 'ok' : s.partial ? 'partial' : 'pending'}">${label}</span></td>
       <td>${escapeHtmlV3(r.vehicle)}${r.merged ? ' <span class="statuspill pending">fecha especial</span>' : ''}</td>
@@ -238,12 +238,13 @@ function personalBodyV3(v, rows) {
 }
 function uberBodyV3(v, dash, rows) {
   const currentDate=isoDate(operationalTuesday()),saved=uberWeeksV3.find(u=>u.vehicleId===v.id&&u.date===currentDate),carry=uberCarryV3(v,currentDate);
+  const currentQuota = v.id==='s1' ? dannyPlan.find(row=>row.date===currentDate)?.amount : undefined;
   const pendingWeeks = rows.filter(r => duePendingWeekV3(r));
-  const summary=[['Semana #',uberWeekNumberV3(v,currentDate)+' · '+fmtShort(currentDate)],['Ganancias Totales',saved?money(saved.gains):'—'],['Reembolsos',money(saved?saved.reimbursements:carry)],['Efectivo',saved?money(saved.cash):'—'],['Cuota',money(saved?.quota || v.weekly)],['Saldo Semana',saved?money(saved.balance):'—']];
+  const summary=[['Semana #',uberWeekNumberV3(v,currentDate)+' · '+fmtShort(currentDate)],['Ganancias Totales',saved?money(saved.gains):'—'],['Reembolsos',money(saved?saved.reimbursements:carry)],['Efectivo',saved?money(saved.cash):'—'],['Cuota',money(currentQuota ?? saved?.quota ?? v.weekly)],['Saldo Semana',saved?money(saved.balance):'—']];
   const targetRows = [...new Map([...rows, ...rowsForTuesday(operationalTuesday()).filter(r=>r.vehicleId===v.id), ...uberWeeksV3.filter(u=>u.vehicleId===v.id).map(u=>({date:u.date,amount:u.quota,received:getPaymentState(v.id,u.date).received}))].map(r=>[r.date,r])).values()].sort((a,b)=>a.date.localeCompare(b.date));
   const currentWeekIso = isoDate(operationalTuesday());
   const preferredDate = targetRows.some(r => r.date === currentWeekIso) ? currentWeekIso : (targetRows.length ? targetRows[targetRows.length - 1].date : '');
-  const targetOptions = targetRows.map(r => `<option value="${r.date}" ${r.date === preferredDate ? 'selected' : ''}>Semana ${uberWeekNumberV3(v,r.date)} · ${fmtShort(r.date)} · ${paymentStatusV3(r).pending > .01 ? 'pendiente '+money(paymentStatusV3(r).pending) : 'pagada'}</option>`).join('');
+  const targetOptions = targetRows.map(r => `<option value="${r.date}" ${r.date === preferredDate ? 'selected' : ''}>Semana ${uberWeekNumberV3(v,r.date)} · ${fmtShort(r.date)} · ${r.amount===0?'sin cobro':paymentStatusV3(r).pending > .01 ? 'pendiente '+money(paymentStatusV3(r).pending) : 'pagada'}</option>`).join('');
   return `<div class="uberLayout">
     <div>
       <div class="legacySummary" id="legacySummary_${safeIdV3(v.id)}">${summary.map((r,i)=>`<div class="legacyRow ${i===5?'legacyBalance':''}"><span>${escapeHtmlV3(r[0]||'')}</span><b>${escapeHtmlV3(String(r[1]||''))}</b></div>`).join('')}</div>
@@ -251,6 +252,7 @@ function uberBodyV3(v, dash, rows) {
     </div>
     <div class="uberForm" data-uber-form="${v.id}"><div class="note">Vigente: Semana ${uberWeekNumberV3(v,currentWeekIso)} · ${fmtShort(currentWeekIso)}<br>Arrastre: ${money(uberCarryV3(v,currentWeekIso))}</div>
       <label>Semana a actualizar</label><select data-field="targetDate">${targetOptions || '<option value="">No hay cuota visible</option>'}</select>
+      ${v.id==='s1' ? '<div class="actions"><button class="light" type="button" onclick="openDannyQuotaV3()">Editar cuota</button></div>' : ''}
       <label>Screenshot de Uber</label><input data-field="screenshot" type="file" accept="image/*">
       <div class="actions"><button class="light miniBtn" onclick="readUberScreenshotV3('${v.id}')">Leer screenshot</button></div>
       <div data-field="ocrStatus" class="miniNote">La lectura automática es una ayuda; confirmá los montos antes de guardar.</div>
@@ -385,6 +387,73 @@ function uberCarryV3(v,date) {
   return Math.min(0,previous?.balance || 0);
 }
 
+
+function openDannyQuotaV3() {
+  if (!backendCapabilities.editDannyQuota) return alert('Para editar la cuota, actualizá el Apps Script y recargá Flotilla.');
+  const dialog = $('dannyQuotaDialog'), select = $('dannyQuotaDate');
+  const lastSave = uberWeeksV3.filter(row=>row.vehicleId==='s1').map(row=>row.date).sort().pop() || '';
+  const weeks = dannyPlan.filter(row=>!row.deferred && row.date>=lastSave &&
+    (row.amount<row.baseAmount || isPendingStatus(row.state)) &&
+    getPaymentState('s1',row.date).received<row.baseAmount-.005);
+  if (!weeks.length) return alert('No hay cuotas disponibles para ajustar.');
+  select.replaceChildren(...weeks.map(row=>new Option(`Semana ${row.week} · ${fmtShort(row.date)}`,row.date)));
+  const current = fieldV3(uberFormV3('s1'),'targetDate')?.value;
+  if (weeks.some(row=>row.date===current)) select.value=current;
+  $('dannyQuotaMessage').textContent='';
+  renderDannyQuotaV3();
+  dialog.showModal();
+}
+
+function renderDannyQuotaV3() {
+  const row=dannyPlan.find(item=>item.date===$('dannyQuotaDate').value);
+  if (!row) return;
+  const received=getPaymentState('s1',row.date).received;
+  const tail=dannyPlan.find(item=>item.deferred);
+  const last=dannyPlan.filter(item=>!item.deferred).slice(-1)[0];
+  const date=parseDate(last.date); date.setUTCDate(date.getUTCDate()+7);
+  const input=$('dannyQuotaAmount');
+  input.min=String(received);
+  input.max=String(row.baseAmount);
+  input.value=String(row.amount);
+  $('dannyQuotaInfo').textContent='Cuota original '+money(row.baseAmount)+' · Recibido '+money(received);
+  $('dannyQuotaDeferred').textContent='Cuota diferida del '+fmtShort(tail?.date || isoDate(date))+': '+money(tail?.amount || 0)+' antes de este ajuste.';
+}
+
+async function saveDannyQuotaV3(event) {
+  event.preventDefault();
+  const button=$('dannyQuotaSave'), amount=$('dannyQuotaAmount').valueAsNumber;
+  if (button.disabled || !Number.isFinite(amount)) return;
+  button.disabled=true;
+  const message=$('dannyQuotaMessage');
+  message.textContent='Guardando…';
+  try {
+    const result=await backend('editDannyQuota',{sessionToken:sessionStorage.getItem(SESSION_KEY),
+      fechaProgramada:$('dannyQuotaDate').value,cuota:amount});
+    if (!result.ok) throw new Error(result.detail || result.message);
+    const confirmation='Cuota actualizada a '+money(result.amount)+'. Cuota diferida del '+fmtShort(result.dueDate)+': '+money(result.deferred)+'.';
+    message.textContent=confirmation;
+    try {
+      const form=uberFormV3('s1');
+      const fields=['targetDate','gains','returns','adjustments','cash','ocrText'];
+      const draft=Object.fromEntries(fields.map(name=>[name,fieldV3(form,name)?.value]));
+      await loadProductionData();
+      await loadPlanDashboardV3(true);
+      renderAll();
+      const updated=uberFormV3('s1');
+      fields.forEach(name=>{
+        const field=fieldV3(updated,name);
+        if (!field || draft[name]===undefined) return;
+        if (name!=='targetDate'||[...field.options].some(option=>option.value===draft[name])) field.value=draft[name];
+      });
+      $('dannyQuotaDialog').close();
+      alert(confirmation);
+    } catch (_) { message.textContent=confirmation+' Recargá para ver los montos.'; }
+  } catch(error) {
+    message.textContent=error.message || 'No se pudo confirmar el ajuste.';
+  } finally { button.disabled=false; }
+}
+window.openDannyQuotaV3=openDannyQuotaV3;
+
 async function saveUberWeekV3(vehicleId) {
   if(!backendCapabilities.safeUber)return alert('El Apps Script activo debe actualizarse con Code.gs antes de guardar Uber.');
   const form=uberFormV3(vehicleId); if(!form)return;
@@ -461,6 +530,9 @@ renderSummary=function(){
 };
 
 function initV3UI(){
+  $('dannyQuotaForm')?.addEventListener('submit',saveDannyQuotaV3);
+  $('dannyQuotaDate')?.addEventListener('change',renderDannyQuotaV3);
+  $('dannyQuotaCancel')?.addEventListener('click',()=>$('dannyQuotaDialog').close());
   if($('savePaymentButton'))$('savePaymentButton').onclick=savePaymentV3;
   if($('cancelPaymentButton'))$('cancelPaymentButton').onclick=closePaymentV3;
   if($('paymentAmount'))$('paymentAmount').addEventListener('keydown',e=>{if(e.key==='Enter')savePaymentV3();});

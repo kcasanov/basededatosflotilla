@@ -455,9 +455,24 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   </div>
 </div>
 
+
+<dialog id="dannyQuotaDialog" class="modalCard" style="border:0;max-width:480px">
+  <form id="dannyQuotaForm">
+    <h3>Editar cuota de Danny</h3>
+    <label for="dannyQuotaDate">Semana</label><select id="dannyQuotaDate"></select>
+    <div id="dannyQuotaInfo" class="miniNote"></div>
+    <label for="dannyQuotaAmount">Cuota de esa semana (₡)</label>
+    <input id="dannyQuotaAmount" type="number" step="0.01" required>
+    <p id="dannyQuotaDeferred" class="miniNote"></p>
+    <p class="miniNote">La diferencia se suma a la cuota posterior al último vencimiento del plan.</p>
+    <div id="dannyQuotaMessage" class="status" role="status"></div>
+    <div class="actions"><button id="dannyQuotaCancel" class="light" type="button">Cerrar</button><button id="dannyQuotaSave" class="dark" type="submit">Guardar ajuste</button></div>
+  </form>
+</dialog>
+
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-<script src="./app.js?v=9"></script>
-<script src="./app-v3.js?v=12"></script>
+<script src="./app.js?v=10"></script>
+<script src="./app-v3.js?v=13"></script>
 <script src="./expenses.js?v=7"></script>
 <script src="./business.js?v=6"></script>
 </div></body></html>
