@@ -28,6 +28,7 @@ let businessExpenseConfig = [];
 let cataExpenseConfig = [];
 let contractVehicles = [];
 let planPayments = [];
+let dannyPlan = [];
 const paymentState = Object.create(null);
 const globalFundingStatusByWeek = Object.create(null);
 const globalFundingStatusRequests = Object.create(null);
@@ -139,6 +140,10 @@ function effectivePaymentState(ev) {
   const st = getPaymentState(ev.vehicleId, ev.date);
   if (ev.vehicleId === 'morning' && (ev.date >= MORNING_MANUAL_TRACKING_FROM || st.received > 0)) return st;
   if (ev.date >= isoDate(operationalTuesday())) return st;
+  if (ev.vehicleId === 's1' && ev.legacyState) {
+    return isPendingStatus(ev.legacyState) || ev.amount <= 0
+      ? st : {...st,status:'APLICADO',historicalApplied:true};
+  }
   const explicit = planPayments.find(p => p.vehicleId === ev.vehicleId && p.date === ev.date);
   const card = typeof planDashboardV3 !== 'undefined' && planDashboardV3.find(c => c.vehicleId === ev.vehicleId);
   const listed = card && (card.legacyPending || []).some(p => normalizeSheetDate(p.date) === ev.date);
@@ -249,6 +254,7 @@ async function loadProductionData() {
     status: String(p.EstadoPlan || '')
   })).filter(p => p.vehicleId && p.date) : [];
 
+  dannyPlan = Array.isArray(r.dannyPlan) ? r.dannyPlan : [];
   Object.keys(paymentState).forEach(k => delete paymentState[k]);
   if (Array.isArray(r.payments)) {
     r.payments.forEach(p => {
@@ -308,6 +314,14 @@ function derivedWeeklyEventsBetween(v, start, end) {
   return out;
 }
 function scheduledEventsForVehicle(v, start, end) {
+  if (v.id === 's1' && dannyPlan.length) {
+    const first = isoDate(start), last = isoDate(end);
+    return dannyPlan.filter(row=>row.date>=first&&row.date<=last).map(row=>({
+      planId:paymentKey(v.id,row.date), vehicleId:v.id, vehicle:v.name,
+      date:row.date, amount:row.amount, iva:row.amount*IVA_RATE,
+      insurance:row.deferred?0:WEEKLY_INSURANCE, source:'legacy', legacyState:row.state
+    }));
+  }
   const plans = plansForVehicle(v.id).filter(p => {
     const d = parseDate(p.date);
     return d >= start && d <= end;

@@ -349,7 +349,7 @@ function centralBuildWeekModel_(weekDate) {
   var personalVehicleIds = {};
   vehicles.forEach(function(v) { personalVehicleIds[String(v.VehicleID || '')] = true; });
   var plans = sheetObjects_(ss.getSheetByName('Plan_Pagos'));
-  var rows = centralScheduledRows_(vehicles, plans, weekDate);
+  var rows = centralScheduledRows_(vehicles, plans, weekDate, true);
 
   rows.forEach(function(r) { r.received = sumReceived_(ss, r.vehicleId, r.date); });
   var personalPayments = sheetObjects_(ss.getSheetByName('Pagos_Reales')).filter(function(p) {
@@ -695,7 +695,7 @@ function centralRoundUp500_(value) {
   return Math.ceil((amount - 0.000001) / 500) * 500;
 }
 
-function centralScheduledRows_(vehicles, plans, weekDate) {
+function centralScheduledRows_(vehicles, plans, weekDate, includeDannyPlan) {
   var weekStart = new Date(weekDate + 'T00:00:00Z');
   weekStart.setUTCDate(weekStart.getUTCDate() - 1);
   var weekEnd = new Date(weekStart.getTime());
@@ -704,6 +704,15 @@ function centralScheduledRows_(vehicles, plans, weekDate) {
 
   vehicles.forEach(function(v) {
     var vehicleId = String(v.VehicleID || '');
+    if (includeDannyPlan && vehicleId === DANNY_VEHICLE_ID_ && bool_(v.PlanIntegracionActiva)) {
+      dannyPlanRows_().rows.forEach(function(row) {
+        var date = new Date(row.date+'T00:00:00Z');
+        if (date < weekStart || date > weekEnd) return;
+        rows.push({vehicleId:vehicleId,date:row.date,amount:row.amount,iva:row.amount*0.13,
+          insurance:row.deferred?0:centralDefaultInsurance_(v)});
+      });
+      return;
+    }
     var vPlans = plans.filter(function(p) { return String(p.VehicleID || '') === vehicleId; });
     if (vPlans.length) {
       vPlans.forEach(function(p) {

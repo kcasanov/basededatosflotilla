@@ -5,6 +5,11 @@ const TOKEN_TTL_MIN = 10;
 const SESSION_PREFIX = 'session_';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const TZ = 'America/Costa_Rica';
+const DANNY_VEHICLE_ID_ = 's1';
+const DANNY_QUOTA_NOTE_ = 'FLOTILLA_CUOTA_DANNY:';
+const DANNY_TAIL_NOTE_ = 'FLOTILLA_CUOTAS_DIFERIDAS_DANNY';
+const DANNY_WEEK_DAYS_ = 7;
+const DANNY_ROUND_UP_CENTS_ = 50000;
 const PAYMENT_TOLERANCE_CRC_ = 0.5; // ajuste de centavos por redondeo Uber.
 
 /**
@@ -36,6 +41,7 @@ function doPost(e) {
       case 'deleteAccount': result = protected_(body, deleteAccount_); break;
       case 'getPlanDashboard': result = protected_(body, getPlanDashboard_); break;
       case 'saveUberWeek': result = protected_(body, saveUberWeek_); break;
+      case 'editDannyQuota': result = protected_(body, editDannyQuota_); break;
       case 'syncCentral': result = {ok:true,disabled:true,message:'Sincronización pausada.'}; break;
       case 'syncGlobalAccount': result = protected_(body, syncCentralAction_); break;
       case 'getGlobalFundingStatus': result = protected_(body, globalFundingStatusAction_); break;
@@ -211,7 +217,7 @@ function reducirSesionesFlotillaACinco() {
 function protected_(body,handler){
   const device = safeDevice_(body.deviceId);
   if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
-  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
+  if (['markPayment','unmarkPayment','saveUberWeek','editDannyQuota','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
     try{return handler(body,device);}finally{lock.releaseLock();}
@@ -221,16 +227,26 @@ function protected_(body,handler){
 
 function bootstrap_(){
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_());
-  return{ok:true,capabilities:{safeUber:true,specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:globalSyncReady_()},vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),accounts:sheetObjects_(ss.getSheetByName('Cuentas')),payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
+  let dannyPlan = null;
+  try { dannyPlan = dannyPlanRows_().rows; } catch (error) { console.warn('Plan Danny: '+error.message); }
+  return{ok:true,dannyPlan,capabilities:{safeUber:true,editDannyQuota:!!dannyPlan?.length,specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:globalSyncReady_()},vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),accounts:sheetObjects_(ss.getSheetByName('Cuentas')),payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
 }
 
 function markPayment_(body,device){
-  const requested=num_(body.montoRecibido),vehicleId=String(body.vehicleId||''),date=ymd_(body.fechaProgramada),expected=num_(body.montoEsperado);
+  const requested=num_(body.montoRecibido),vehicleId=String(body.vehicleId||''),date=ymd_(body.fechaProgramada);
+  let expected=num_(body.montoEsperado);
   if(requested<=0)return{ok:false,message:'El abono debe ser mayor a ₡0.'};
   if(!vehicleId||!date)return{ok:false,message:'Vehículo y fecha programada son requeridos.'};
   const startedAt = Date.now();
   const vehicle=vehicleObjectById_(vehicleId);
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()), sh=ss.getSheetByName('Pagos_Reales');
+  const dannyQuota = vehicleId === DANNY_VEHICLE_ID_ && bool_(vehicle?.PlanIntegracionActiva)
+    ? dannyPlanRows_().rows.find(row => row.date === date) : null;
+  if (vehicleId === DANNY_VEHICLE_ID_ && bool_(vehicle?.PlanIntegracionActiva)) {
+    if (!dannyQuota) return {ok:false, message:'No encontré esta cuota en el plan de Danny.'};
+    expected = dannyQuota.amount;
+    if (expected <= 0) return {ok:false, message:'Esta semana no tiene cobro. El monto está diferido al final.'};
+  }
   const paymentId = String(body.pagoId || '').trim();
   if (paymentId) {
     const existing = sheetObjects_(sh).find(payment => String(payment.PagoID) === paymentId);
@@ -354,9 +370,178 @@ function legacyObligationsTo_(sh,targetDate){
   let quotaIdx=header.findIndex(x=>norm(x)==='cuota total'); if(quotaIdx<0)quotaIdx=header.findIndex(x=>norm(x)==='cuota');
   if(weekIdx<0||dateIdx<0)return[];
   const values=sh.getRange(9,1,sh.getLastRow()-8,width).getValues(),out=[];
-  values.forEach((r,i)=>{const date=ymd_(r[dateIdx]);if(!date||date>targetDate)return;out.push({row:i+9,week:num_(r[weekIdx]),date:date,amount:quotaIdx>=0?legacyMoney_(r[quotaIdx]):0,state:stateIdx>=0?String(r[stateIdx]||''):''});});
+  values.forEach((r,i)=>{const date=ymd_(r[dateIdx]);if(!date||date>targetDate)return;out.push({row:i+9,week:num_(r[weekIdx]),date:date,amount:quotaIdx>=0?legacyMoney_(r[quotaIdx]):0,hasAmount:quotaIdx>=0&&r[quotaIdx]!=='',state:stateIdx>=0?String(r[stateIdx]||''):''});});
   return out.sort((a,b)=>a.date.localeCompare(b.date));
 }
+
+function dannyMoneyCell_(amount) {
+  const [whole,cents] = amount.toFixed(2).split('.');
+  return '₡'+whole.replace(/\B(?=(\d{3})+(?!\d))/g,' ')+','+cents;
+}
+
+function dannyPlanRows_(source) {
+  const sheet = source || SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName('S1 Pro');
+  if (!sheet || sheet.getLastRow() < 9) throw new Error('No se encontró el plan del S1 Pro.');
+  const headers = sheet.getRange(8,1,1,8).getDisplayValues()[0].map(value=>value.trim().toLowerCase());
+  const expected = ['semana','fecha','saldo inicial','cuota total','imp traspaso','cuota útil','saldo final','estado'];
+  if (expected.some((name,i)=>headers[i]!==name)) {
+    throw new Error('Cambió el formato del plan del S1 Pro.');
+  }
+  const range = sheet.getRange(9,1,sheet.getLastRow()-8,8);
+  const values = range.getValues(), notes = range.getNotes();
+  const rows = values.flatMap((row,i)=>{
+    const date = ymd_(row[1]), week = num_(row[0]);
+    if (!date || !week) return [];
+    const amount = legacyMoney_(row[3]);
+    const note = notes[i][3];
+    const base = note.startsWith(DANNY_QUOTA_NOTE_) ? JSON.parse(note.slice(DANNY_QUOTA_NOTE_.length)) : null;
+    return [{i,date,week,amount,baseAmount:base?.amount ?? amount,workedDays:base?.workedDays ?? null,state:String(row[7]||''),
+      deferred:notes[i][0]===DANNY_TAIL_NOTE_}];
+  });
+  return {sheet,values,notes,rows};
+}
+
+function editDannyQuota_(body, device) {
+  const vehicle = vehicleObjectById_(DANNY_VEHICLE_ID_);
+  if (!vehicle || !bool_(vehicle.PlanIntegracionActiva) || vehicle.PlanSheetTab !== 'S1 Pro') {
+    return {ok:false,message:'El plan del S1 Pro no está disponible para editar.'};
+  }
+  const date = ymd_(body.fechaProgramada), workedDays = body.diasTrabajados;
+  if (!Number.isInteger(workedDays) || workedDays < 0 || workedDays > DANNY_WEEK_DAYS_) {
+    return {ok:false,message:'Ingresá los días trabajados de la semana, de 0 a 7.'};
+  }
+  const {sheet,values,notes,rows} = dannyPlanRows_();
+  const original = rows.filter(row=>!row.deferred);
+  const target = original.find(row=>row.date===date), last = original[original.length-1];
+  const weeklyCap = Math.round(num_(vehicle.CuotaSemanal)*100);
+  if (!target || weeklyCap<=0) return {ok:false,message:'Seleccioná una semana válida del plan de Danny.'};
+  const baseCents = Math.round(target.baseAmount*100);
+  const roundedCents = Math.ceil(baseCents*workedDays/(DANNY_WEEK_DAYS_*DANNY_ROUND_UP_CENTS_))*DANNY_ROUND_UP_CENTS_;
+  const amount = Math.min(baseCents,roundedCents)/100;
+  const oldTail = rows.filter(row=>row.deferred);
+  const firstTailIndex = oldTail[0]?.i ?? values.length;
+  const baseDate = new Date(last.date+'T00:00:00Z').getTime();
+  const tailDateAt = index => Utilities.formatDate(new Date(baseDate+(index+1)*604800000),'UTC','yyyy-MM-dd');
+  const dueDate = tailDateAt(0);
+  if (firstTailIndex<=last.i || oldTail.some((row,i)=>row.i!==firstTailIndex+i||row.date!==tailDateAt(i)||row.week!==last.week+i+1)) {
+    return {ok:false,message:'Revisá la posición de las cuotas diferidas en el plan.'};
+  }
+  const previousDeferred = oldTail.reduce((sum,row)=>sum+Math.round(row.amount*100),0);
+  const delta = centralRound_(target.amount-amount);
+  const deferredCents = previousDeferred+Math.round(delta*100);
+  if (deferredCents<0) return {ok:false,message:'El saldo de las cuotas diferidas requiere revisión.'};
+  const deferred = deferredCents/100;
+  const tailCount = Math.ceil(deferredCents/weeklyCap);
+  const amountAt = i => Math.max(0,Math.min(weeklyCap,deferredCents-i*weeklyCap))/100;
+  const result = {ok:true,amount,deferred,dueDate,tailCount,lastDueDate:tailCount?tailDateAt(tailCount-1):null};
+  const unchangedSchedule = tailCount===oldTail.length && oldTail.every((row,i)=>row.amount===amountAt(i));
+  if (amount===target.amount && unchangedSchedule) return result;
+
+  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
+  const receipts = new Map();
+  sheetObjects_(main.getSheetByName('Pagos_Reales')).forEach(payment=>{
+    if (String(payment.VehicleID)!==DANNY_VEHICLE_ID_) return;
+    const paidDate = ymd_(payment.FechaProgramada);
+    receipts.set(paidDate,(receipts.get(paidDate)||0)+Math.round(num_(payment.MontoRecibido)*100));
+  });
+  const received = (receipts.get(date)||0)/100;
+  if (amount<received-.005 || (!pendingStatus_(target.state) && received<=.005 && target.amount>0)) {
+    return {ok:false,message:'La cuota no se puede reducir por debajo de lo recibido ni editar si ya figura pagada fuera de Flotilla.'};
+  }
+  const uber = main.getSheetByName('Uber_Semanas');
+  const statement = sheetObjects_(uber).filter(row=>String(row.VehicleID)===DANNY_VEHICLE_ID_);
+  if (statement.some(row=>ymd_(row.FechaProgramada)>date)) {
+    return {ok:false,message:'Esta cuota es anterior a otro registro de Uber. Elegí una semana sin registros posteriores.'};
+  }
+  const slots = Math.max(oldTail.length,tailCount);
+  for (let i=0;i<slots;i++) {
+    const paidCents = receipts.get(tailDateAt(i))||0;
+    if (paidCents>Math.round(amountAt(i)*100)) return {ok:false,message:'Hay pagos aplicados a una semana diferida que superan el nuevo monto de esa semana.'};
+    const row = values[firstTailIndex+i];
+    if (i>=oldTail.length && (row?.some(value=>value!=='') || notes[firstTailIndex+i]?.some(Boolean))) {
+      return {ok:false,message:'Hay otros datos debajo del plan. Liberá las filas antes de agregar más cuotas.'};
+    }
+  }
+  const row = values[target.i];
+  const oldNote = notes[target.i][3];
+  const oldFee = legacyMoney_(row[4]), oldNet = legacyMoney_(row[5]);
+  const base = oldNote.startsWith(DANNY_QUOTA_NOTE_) ? JSON.parse(oldNote.slice(DANNY_QUOTA_NOTE_.length)) :
+    {amount:target.amount,fee:oldFee,net:oldNet};
+  const fee = Math.min(base.fee,amount);
+  const feeDelta = centralRound_(oldFee-fee), netDelta = centralRound_(delta-feeDelta);
+  let remainingFee = oldTail.reduce((sum,entry)=>sum+Math.round(legacyMoney_(values[entry.i][4])*100),0)+Math.round(feeDelta*100);
+  if (remainingFee<0 || remainingFee>deferredCents) return {ok:false,message:'El desglose de las cuotas diferidas requiere revisión.'};
+  let remainingPrincipal = deferredCents-remainingFee;
+  const lastIndex = firstTailIndex+slots-1;
+  const endRow = lastIndex+9;
+  if (endRow>sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(),endRow-sheet.getMaxRows());
+  const write = sheet.getRange(target.i+9,1,lastIndex-target.i+1,8);
+  const previous = write.getValues(), formulas = write.getFormulas();
+  const backup = previous.map((r,i)=>r.map((value,j)=>formulas[i][j]||value));
+  const next = backup.map(r=>r.slice());
+  const put = (i,j,value)=>{
+    if (formulas[i-target.i][j]) throw new Error('El plan tiene una fórmula en una celda que se necesita ajustar.');
+    next[i-target.i][j] = value;
+  };
+  original.filter(r=>r.i>=target.i).forEach(r=>{
+    if (r.i>target.i) put(r.i,2,dannyMoneyCell_(centralRound_(legacyMoney_(values[r.i][2])+netDelta)));
+    put(r.i,6,dannyMoneyCell_(centralRound_(legacyMoney_(values[r.i][6])+netDelta)));
+  });
+  put(target.i,3,dannyMoneyCell_(amount));
+  put(target.i,4,dannyMoneyCell_(fee));
+  put(target.i,5,dannyMoneyCell_(Math.max(0,centralRound_(base.net-((base.amount-base.fee)-(amount-fee))))));
+  put(target.i,7,received>=amount-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente');
+  const tailNotes = [];
+  for (let i=0;i<slots;i++) {
+    const index = firstTailIndex+i, due = tailDateAt(i), installment = amountAt(i);
+    if (i>=tailCount) {
+      for (let col=0;col<8;col++) put(index,col,'');
+      tailNotes.push(['']);
+      continue;
+    }
+    const feeCents = Math.min(remainingFee,Math.round(installment*100));
+    const principal = Math.round(installment*100)-feeCents;
+    const previousPrincipal = remainingPrincipal;
+    remainingFee -= feeCents;
+    remainingPrincipal -= principal;
+    const paid = (receipts.get(due)||0)/100;
+    [last.week+i+1,due,dannyMoneyCell_(previousPrincipal/100),dannyMoneyCell_(installment),
+      dannyMoneyCell_(feeCents/100),dannyMoneyCell_(principal/100),dannyMoneyCell_(remainingPrincipal/100),
+      paid>=installment-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente'].forEach((value,col)=>put(index,col,value));
+    tailNotes.push([DANNY_TAIL_NOTE_]);
+  }
+
+  const quotaNote = sheet.getRange(target.i+9,4);
+  const tailNote = slots ? sheet.getRange(firstTailIndex+9,1,slots,1) : null;
+  const previousTailNotes = tailNote?.getNotes();
+  const box = sheet.getRange('B5'), oldBox = box.getValue();
+  const uberValues = statement.some(r=>ymd_(r.FechaProgramada)===date) ? uber.getDataRange().getValues() : [];
+  const uberIndex = uberValues.findIndex((r,i)=>i>0&&String(r[1])===DANNY_VEHICLE_ID_&&ymd_(r[4])===date);
+  const savedRange = uberIndex>0 ? uber.getRange(uberIndex+1,12,1,4) : null;
+  const previousSaved = savedRange?.getValues();
+  try {
+    write.setValues(next);
+    quotaNote.setNote(DANNY_QUOTA_NOTE_+JSON.stringify({...base,workedDays}));
+    if (tailNote) tailNote.setNotes(tailNotes);
+    if (savedRange) {
+      const [oldQuota,oldBalance,available] = previousSaved[0];
+      const state = received>=amount-PAYMENT_TOLERANCE_CRC_?'PAGADA':date<operationalTuesday_()?'CERRADA_PENDIENTE':'PENDIENTE';
+      savedRange.setValues([[amount,centralRound_(num_(oldBalance)+num_(oldQuota)-amount),available,state]]);
+      box.setValue(amount);
+    }
+    SpreadsheetApp.flush();
+  } catch (error) {
+    write.setValues(backup);
+    quotaNote.setNote(oldNote);
+    if (tailNote) tailNote.setNotes(previousTailNotes);
+    if (savedRange) { savedRange.setValues(previousSaved); box.setValue(oldBox); }
+    SpreadsheetApp.flush();
+    throw error;
+  }
+  log_('CUOTA',DANNY_VEHICLE_ID_,'EDIT_QUOTA',JSON.stringify({date,before:target.amount,workedDays,amount,dueDate,deferred,tailCount}),device);
+  return result;
+}
+
 function pendingDueObligations_(rows,todayIso){
   return rows.filter(r=>pendingStatus_(r.state)&&r.date<todayIso);
 }
@@ -437,9 +622,9 @@ function saveUberWeekCore_(body,device,originalPayment){
   // External summary is a display, not proof of an unrecorded payment.
 
   const legacyRows=legacyObligationsTo_(legacySh,targetDate),fallback=serverScheduleTo_(vehicle,targetDate);
-  const obligations=legacyRows.length?legacyRows.map(r=>({planId:vehicleId+'|'+r.date,week:r.week,date:r.date,amount:r.amount||num_(vehicle.CuotaSemanal),legacyState:String(r.state||''),legacyRow:r.row})):fallback.map(r=>Object.assign({},r,{legacyState:''}));
+  const obligations=legacyRows.length?legacyRows.map(r=>({planId:vehicleId+'|'+r.date,week:r.week,date:r.date,amount:vehicleId===DANNY_VEHICLE_ID_&&r.hasAmount?r.amount:(r.amount||num_(vehicle.CuotaSemanal)),legacyState:String(r.state||''),legacyRow:r.row})):fallback.map(r=>Object.assign({},r,{legacyState:''}));
   if(!obligations.length)return{ok:false,message:'No encontré cuotas programadas hasta esa fecha.'};
-  const target=obligations.find(o=>o.date===targetDate),week=target.week||weekNumberForDate_(vehicle,targetDate),quota=num_(target.amount||vehicle.CuotaSemanal);
+  const target=obligations.find(o=>o.date===targetDate),week=target.week||weekNumberForDate_(vehicle,targetDate),quota=num_(target.amount ?? vehicle.CuotaSemanal);
   const carryIn=previousCarry_(main,vehicleId,targetDate,legacySh,week);
   const reimbursements=returns+adjust+carryIn;
   const rawAvailable=Math.max(0,gains+returns+adjust-cash);
@@ -520,8 +705,11 @@ function sumReceived_(main,vehicleId,date){
 function syncLegacyStatusForPayment_(vehicleId,date,expected){
   try{
     const vehicle=vehicleObjectById_(vehicleId); if(!vehicle||!bool_(vehicle.PlanIntegracionActiva)||!vehicle.PlanSheetTab)return;
-    const main=SpreadsheetApp.openById(mainSpreadsheetId_()),received=sumReceived_(main,vehicleId,ymd_(date)),need=expected>0?expected:num_(vehicle.CuotaSemanal),state=received>=need-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente';
+    const main=SpreadsheetApp.openById(mainSpreadsheetId_()),received=sumReceived_(main,vehicleId,ymd_(date));
     const legacy=SpreadsheetApp.openById(planSpreadsheetId_()),sh=legacy.getSheetByName(String(vehicle.PlanSheetTab)); if(!sh)return;
+    const dannyQuota = vehicleId===DANNY_VEHICLE_ID_ ? legacyObligationsTo_(sh,ymd_(date)).find(r=>r.date===ymd_(date)) : null;
+    const need=dannyQuota?.hasAmount ? dannyQuota.amount : expected>0?expected:num_(vehicle.CuotaSemanal);
+    const state=received>=need-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente';
     setLegacyStatus_(sh,ymd_(date),state);
   }catch(e){log_('SYNC',vehicleId,'LEGACY_STATUS_ERROR',String(e));}
 }
