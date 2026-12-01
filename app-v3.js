@@ -131,7 +131,7 @@ function openPaymentV3(encodedKey) {
 function paymentHistoryHtmlV3(key) {
   const st = paymentState[key];
   if (!st || !Array.isArray(st.movements) || !st.movements.length) return '<div class="placeholder smallPlaceholder">Todavía no hay abonos.</div>';
-  return `<div class="movementList">${st.movements.map(m => `<div class="movementRow"><span>${fmtShort(m.date)} · ${escapeHtmlV3(m.origin || 'MANUAL')}</span><b>${money(m.amount)}</b></div>`).join('')}</div>`;
+  return `<div class="movementList">${st.movements.map(m => `<div class="movementRow"><span>${fmtShort(m.date)} · ${escapeHtmlV3(m.origin || 'MANUAL')}</span><b>${money(m.amount)}</b>${movementActionsV5(m, false)}</div>`).join('')}</div>`;
 }
 function closePaymentV3() { $('paymentModal').classList.remove('show'); selectedPaymentV3 = null; }
 async function savePaymentV3() {
@@ -142,6 +142,7 @@ async function savePaymentV3() {
   if (pending <= .5) return alert('Esta cuota ya está completamente pagada (redondeada al colón).');
   // Permitir redondear hacia arriba a colones. El backend aplica solo el saldo real.
   if (amount > Math.ceil(pending) + .01) return alert(`El máximo que falta de esta cuota es ${money(Math.ceil(pending))}. Si existe dinero adicional, registralo en la siguiente semana correspondiente.`);
+  row.pendingPaymentId ||= crypto.randomUUID();
   $('savePaymentButton').disabled = true;
   const realDate = isoDate(crTodayUTC());
   const fundingWeek = paymentDistributionForMovement(row.date, realDate);
@@ -150,22 +151,29 @@ async function savePaymentV3() {
   try {
     const after = st.received + amount;
     const res = await backend('markPayment', {
-      sessionToken: sessionStorage.getItem(SESSION_KEY), planId: row.planId || row.key, vehicleId: row.vehicleId,
+      sessionToken: sessionStorage.getItem(SESSION_KEY), pagoId: row.pendingPaymentId, planId: row.planId || row.key, vehicleId: row.vehicleId,
       fechaProgramada: row.date, fechaReal: realDate, montoEsperado: row.amount, montoRecibido: amount,
       estado: after >= row.amount - .5 ? 'PAGADO' : 'PARCIAL', nota: $('paymentNote').value.trim(), origen: 'MANUAL'
     });
     if (!res.ok) throw new Error(res.message || 'No se pudo registrar el abono');
-    closePaymentV3(); await loadProductionData(); renderAll();
-    window.refreshPlanInBackgroundV34?.();
-    if (paymentIsPersonal) await offerCentralFunding(beforeCentral, fundingTuesday);
+    closePaymentV3();
     reportManagedPaymentSyncV5(res.globalDistribution);
+    try {
+      await loadProductionData();
+      renderAll();
+      window.refreshPlanInBackgroundV34?.();
+    } catch (_) {
+      alert('El abono quedó guardado. Recargá para ver la cuota actualizada.');
+      return;
+    }
+    if (paymentIsPersonal) await offerCentralFunding(beforeCentral, fundingTuesday);
   } catch (e) { alert(e.message || 'Error registrando el abono'); }
   finally { $('savePaymentButton').disabled = false; }
 }
 function reportManagedPaymentSyncV5(result) {
   if (!result) return;
   if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(result);
-  if (!result.ok) alert('Movimiento guardado en Flotilla. ' + result.message);
+  if (!result.ok) alert(['Movimiento guardado en Flotilla.', result.message, result.detail].filter(Boolean).join('\n'));
 }
 async function removeLastPaymentV3(encodedKey) {
   const st=paymentState[decodeURIComponent(encodedKey)];
@@ -888,33 +896,65 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
 })();
 
 let movementHistoryLimit = 10;
-function movementHistoryRows() {
+function movementHistoryRows(entity = 'PERSONAL') {
   return [...Object.entries(paymentState).flatMap(([key,st])=>(st.movements || []).map((m,index)=>({...m,key,index}))),...reversedMovements]
-    .filter(m => contractVehicles.some(v => v.id === String(m.key || '').split('|')[0] && v.entity === 'PERSONAL'))
+    .filter(m => contractVehicles.some(v => v.id === String(m.key || '').split('|')[0] && v.entity === entity))
     .sort((a,b)=>String(b.createdAt || b.date).localeCompare(String(a.createdAt || a.date)) || b.index-a.index);
 }
-function renderMovementHistory() {
-  const box=$('movementHistory'); if(!box)return;
-  const rows=movementHistoryRows();
+
+function movementActionsV5(movement, showUber) {
+  if (movement.reversed) return '<span>Reversado</span>';
+  if (!movement.pagoId) return '';
+  const isManual = String(movement.origin || 'MANUAL').toUpperCase() === 'MANUAL';
+  if (!isManual && !showUber) return '';
+  const id = escapeHtmlV3(movement.pagoId);
+  return '<button type="button" class="light miniBtn" data-payment-id="'+id+'">'+
+    (isManual ? 'Reversar' : 'Corregir desde Uber')+'</button>';
+}
+
+function bindMovementActionsV5(container) {
+  if (!container || container.dataset.actionsBound) return;
+  container.dataset.actionsBound = '1';
+  container.addEventListener('click', async event => {
+    const button = event.target.closest('[data-payment-id]');
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    try {
+      await reverseMovement(button.dataset.paymentId);
+    } finally { button.disabled = false; }
+  });
+}
+
+function renderMovementHistory(entity = 'PERSONAL', boxId = 'movementHistory', moreId = 'moreMovements') {
+  const box=$(boxId); if(!box)return;
+  const rows=movementHistoryRows(entity);
   box.innerHTML=rows.slice(0,movementHistoryLimit).map(m=>{
     const vehicleId=m.key.split('|')[0],v=contractVehicles.find(v=>v.id===vehicleId);
-    const action=m.reversed?'<span>Reversado</span>':'<button class="light miniBtn" data-payment-id="'+escapeHtmlV3(m.pagoId)+'">'+(String(m.origin).toUpperCase()==='MANUAL'?'Reversar':'Corregir desde Uber')+'</button>';
-    return '<tr><td>'+escapeHtmlV3(v?.name || vehicleId)+'</td><td>'+fmtShort(m.reversed ? m.createdAt : m.date || m.createdAt)+'</td><td>'+fmtShort(m.key.split('|')[1])+'</td><td><b>'+money(m.amount)+'</b></td><td>'+action+'</td></tr>';
+    return '<tr><td>'+escapeHtmlV3(v?.name || vehicleId)+'</td><td>'+fmtShort(m.reversed ? m.createdAt : m.date || m.createdAt)+'</td><td>'+fmtShort(m.key.split('|')[1])+'</td><td><b>'+money(m.amount)+'</b></td><td>'+movementActionsV5(m, entity==='PERSONAL')+'</td></tr>';
   }).join('') || '<tr><td colspan="5">No hay movimientos.</td></tr>';
-  box.querySelectorAll('[data-payment-id]').forEach(btn=>btn.onclick=()=>reverseMovement(btn.dataset.paymentId));
-  $('moreMovements').hidden=rows.length<=movementHistoryLimit;
+  bindMovementActionsV5(box);
+  $(moreId).hidden=rows.length<=movementHistoryLimit;
 }
 async function reverseMovement(id) {
   if(!backendCapabilities.specificManualReversal)return alert('El Apps Script activo debe actualizarse antes de reversar pagos desde este historial.');
   const entry=Object.entries(paymentState).find(([,st])=>st.movements?.some(m=>m.pagoId===id));
   const m=entry?.[1].movements.find(m=>m.pagoId===id); if(!m)return;
-  if(m.origin.toUpperCase()!=='MANUAL')return openUberFromWeekV3(entry[0].split('|')[0]);
+  if(String(m.origin || 'MANUAL').toUpperCase()!=='MANUAL')return openUberFromWeekV3(entry[0].split('|')[0]);
   if(!confirm('¿Reversar este abono específico de '+money(m.amount)+' del '+fmtShort(m.date)+'?'))return;
   try {
     const r=await backend('unmarkPayment',{sessionToken:sessionStorage.getItem(SESSION_KEY),pagoId:id});
     if(!r.ok)throw new Error(r.message || 'No se pudo reversar');
-    await loadProductionData(); await loadPlanDashboardV3(true); renderAll();
+    if (selectedPaymentV3) closePaymentV3();
     reportManagedPaymentSyncV5(r.globalDistribution);
+    try {
+      await loadProductionData();
+      renderAll();
+      window.refreshPlanInBackgroundV34?.();
+    } catch (_) {
+      alert('El abono quedó reversado. Recargá para ver el saldo actualizado.');
+      return;
+    }
+    if (r.globalDistribution?.ok) alert('Abono reversado. La distribución del archivo global quedó actualizada.');
     if(r.globalAdjustment?.ok===false){
       const detail=(r.globalAdjustment.errors||[]).map(x=>x.cuentaId+': '+x.message).join('\n');
       alert((r.warning||'El pago se reversó, pero quedó pendiente revisar el archivo global.')+(detail?'\n\n'+detail:''));
@@ -933,4 +973,5 @@ async function reverseMovement(id) {
 }
 document.addEventListener('DOMContentLoaded',()=>{
   $('moreMovements').onclick=()=>{movementHistoryLimit+=10;renderMovementHistory();};
+  bindMovementActionsV5($('paymentHistory'));
 });
