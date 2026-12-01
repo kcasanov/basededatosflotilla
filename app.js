@@ -9,6 +9,8 @@ const money = n => new Intl.NumberFormat('es-CR', {
 const IVA_RATE = 0.13;
 const WEEKLY_INSURANCE = 5000;
 const MORNING_INSURANCE = 10000;
+// The Morning has no external plan. Earlier unrecorded installments are not imported as debt.
+const MORNING_MANUAL_TRACKING_FROM = '2026-11-30';
 const INTEREST_FACTOR = 0.006;
 const APP_BASE = location.pathname.startsWith('/kcasanova/baseflotilla') ? '/kcasanova/baseflotilla' : '';
 const BACKEND_URL = APP_BASE + '/api';
@@ -135,6 +137,7 @@ function isPendingStatus(value) {
 }
 function effectivePaymentState(ev) {
   const st = getPaymentState(ev.vehicleId, ev.date);
+  if (ev.vehicleId === 'morning' && (ev.date >= MORNING_MANUAL_TRACKING_FROM || st.received > 0)) return st;
   if (ev.date >= isoDate(operationalTuesday())) return st;
   const explicit = planPayments.find(p => p.vehicleId === ev.vehicleId && p.date === ev.date);
   const card = typeof planDashboardV3 !== 'undefined' && planDashboardV3.find(c => c.vehicleId === ev.vehicleId);
@@ -355,12 +358,13 @@ function getLateRows() {
   if (!contractVehicles.length) return [];
   const cutoff = weekDate();
   const start = trackingStartDate();
-  const end = new Date(cutoff); end.setUTCDate(end.getUTCDate() - 1);
+  // The selected week begins on Monday, one day before its Tuesday label.
+  const end = new Date(cutoff); end.setUTCDate(end.getUTCDate() - 2);
   if (end < start) return [];
   return allScheduledEventsBetween(start, end).map(ev => {
     const st = effectivePaymentState(ev);
     const missing = st.historicalApplied ? 0 : Math.max(0, ev.amount - st.received);
-    const weeksLate = Math.max(1, Math.ceil((cutoff - parseDate(ev.date)) / 604800000));
+    const weeksLate = (cutoff - operationalTuesday(parseDate(ev.date))) / 604800000;
     return { ...ev, ...st, missing, weeksLate, key: paymentKey(ev.vehicleId, ev.date) };
   }).filter(r => r.missing > 0.5);
 }

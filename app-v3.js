@@ -58,11 +58,13 @@ getLateRows = function () {
     if (!v || v.entity !== 'PERSONAL' || !Array.isArray(card.legacyPending)) return;
     card.legacyPending.forEach(p => {
       const date = normalizeSheetDate(p.date);
-      if (!date || parseDate(date) >= cutoff) return;
+      if (!date) return;
+      const scheduledWeek = operationalTuesday(parseDate(date));
+      if (scheduledWeek >= cutoff) return;
       const key = paymentKey(v.id, date), st = getPaymentState(v.id, date);
       const amount = Number(p.quota || v.weekly || 0), missing = Math.max(0, amount - Number(st.received || 0));
       if (missing <= .5) return;
-      const weeksLate = Math.max(1, Math.ceil((cutoff - parseDate(date)) / 604800000));
+      const weeksLate = (cutoff - scheduledWeek) / 604800000;
       map.set(key, {
         planId:key, vehicleId:v.id, vehicle:v.name, date, amount, iva:amount * IVA_RATE, insurance:WEEKLY_INSURANCE,
         received:Number(st.received || 0), realDate:st.realDate || '', status:st.status || 'Pendiente', pagoId:st.pagoId || '',
