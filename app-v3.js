@@ -408,29 +408,61 @@ function renderDannyQuotaV3() {
   const row=dannyPlan.find(item=>item.date===$('dannyQuotaDate').value);
   if (!row) return;
   const received=getPaymentState('s1',row.date).received;
-  const tail=dannyPlan.find(item=>item.deferred);
+  $('dannyQuotaDays').value=row.workedDays ?? '';
+  $('dannyQuotaInfo').textContent='Cuota original '+money(row.baseAmount)+' · Cuota vigente '+money(row.amount)+' · Recibido '+money(received);
+  updateDannyQuotaPreviewV3();
+}
+
+function updateDannyQuotaPreviewV3() {
+  const row=dannyPlan.find(item=>item.date===$('dannyQuotaDate').value);
+  const preview=$('dannyQuotaPreview'), status=$('dannyQuotaDeferred'), button=$('dannyQuotaSave');
+  const days=$('dannyQuotaDays').valueAsNumber;
+  const cap=Math.round(Number(contractVehicles.find(vehicle=>vehicle.id==='s1')?.weekly||0)*100);
+  const previous=dannyPlan.filter(item=>item.deferred).reduce((sum,item)=>sum+Math.round(item.amount*100),0);
+  if (!row || !cap || !Number.isInteger(days) || days<0 || days>7) {
+    button.disabled=true;
+    preview.textContent='Indicá de 0 a 7 días trabajados.';
+    status.textContent=previous?'Ya hay '+money(previous/100)+' diferidos al final del plan.':'';
+    return;
+  }
+  const base=Math.round(row.baseAmount*100);
+  const amount=Math.min(base,Math.ceil(base*days/(7*50000))*50000);
+  const deferred=previous+Math.round(row.amount*100)-amount;
+  const received=Math.round(getPaymentState('s1',row.date).received*100);
+  button.disabled=amount<received || deferred<0;
+  preview.textContent='Cuota de esa semana '+money(amount/100)+' · Diferencia respecto de la original '+money((base-amount)/100)+'.';
+  if (amount<received) {
+    status.textContent='La cuota calculada queda por debajo de lo recibido.';
+    return;
+  }
+  if (deferred<=0) {
+    status.textContent=deferred===0?'El plan quedaría sin cuotas diferidas.':'El saldo diferido requiere revisión.';
+    return;
+  }
   const last=dannyPlan.filter(item=>!item.deferred).slice(-1)[0];
-  const date=parseDate(last.date); date.setUTCDate(date.getUTCDate()+7);
-  const input=$('dannyQuotaAmount');
-  input.min=String(received);
-  input.max=String(row.baseAmount);
-  input.value=String(row.amount);
-  $('dannyQuotaInfo').textContent='Cuota original '+money(row.baseAmount)+' · Recibido '+money(received);
-  $('dannyQuotaDeferred').textContent='Cuota diferida del '+fmtShort(tail?.date || isoDate(date))+': '+money(tail?.amount || 0)+' antes de este ajuste.';
+  const firstDate=parseDate(last.date); firstDate.setUTCDate(firstDate.getUTCDate()+7);
+  const count=Math.floor(deferred/cap), remainder=deferred%cap, parts=[];
+  if (count) parts.push(count+' cuota'+(count===1?'':'s')+' de '+money(cap/100));
+  if (remainder) parts.push('1 cuota de '+money(remainder/100));
+  status.textContent='Al final desde el '+fmtShort(isoDate(firstDate))+': '+parts.join(' y ')+' · Total '+money(deferred/100)+'.';
 }
 
 async function saveDannyQuotaV3(event) {
   event.preventDefault();
-  const button=$('dannyQuotaSave'), amount=$('dannyQuotaAmount').valueAsNumber;
-  if (button.disabled || !Number.isFinite(amount)) return;
-  button.disabled=true;
+  const button=$('dannyQuotaSave'), days=$('dannyQuotaDays').valueAsNumber;
+  if (button.disabled || !Number.isInteger(days) || days<0 || days>7) return;
+  const controls=[button,$('dannyQuotaDate'),$('dannyQuotaDays'),$('dannyQuotaCancel')];
+  controls.forEach(control=>control.disabled=true);
   const message=$('dannyQuotaMessage');
   message.textContent='Guardando…';
   try {
     const result=await backend('editDannyQuota',{sessionToken:sessionStorage.getItem(SESSION_KEY),
-      fechaProgramada:$('dannyQuotaDate').value,cuota:amount});
+      fechaProgramada:$('dannyQuotaDate').value,diasTrabajados:days});
     if (!result.ok) throw new Error(result.detail || result.message);
-    const confirmation='Cuota actualizada a '+money(result.amount)+'. Cuota diferida del '+fmtShort(result.dueDate)+': '+money(result.deferred)+'.';
+    const tailCount=Number(result.tailCount||0);
+    const confirmation='Cuota actualizada a '+money(result.amount)+'. '+(tailCount
+      ? money(result.deferred)+' diferidos en '+tailCount+' cuota'+(tailCount===1?'':'s')+' desde el '+fmtShort(result.dueDate)+'.'
+      : 'El plan quedó sin cuotas diferidas.');
     message.textContent=confirmation;
     try {
       const form=uberFormV3('s1');
@@ -450,7 +482,10 @@ async function saveDannyQuotaV3(event) {
     } catch (_) { message.textContent=confirmation+' Recargá para ver los montos.'; }
   } catch(error) {
     message.textContent=error.message || 'No se pudo confirmar el ajuste.';
-  } finally { button.disabled=false; }
+  } finally {
+    controls.forEach(control=>control.disabled=false);
+    updateDannyQuotaPreviewV3();
+  }
 }
 window.openDannyQuotaV3=openDannyQuotaV3;
 
@@ -532,6 +567,7 @@ renderSummary=function(){
 function initV3UI(){
   $('dannyQuotaForm')?.addEventListener('submit',saveDannyQuotaV3);
   $('dannyQuotaDate')?.addEventListener('change',renderDannyQuotaV3);
+  $('dannyQuotaDays')?.addEventListener('input',updateDannyQuotaPreviewV3);
   $('dannyQuotaCancel')?.addEventListener('click',()=>$('dannyQuotaDialog').close());
   if($('savePaymentButton'))$('savePaymentButton').onclick=savePaymentV3;
   if($('cancelPaymentButton'))$('cancelPaymentButton').onclick=closePaymentV3;

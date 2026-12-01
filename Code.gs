@@ -8,6 +8,8 @@ const TZ = 'America/Costa_Rica';
 const DANNY_VEHICLE_ID_ = 's1';
 const DANNY_QUOTA_NOTE_ = 'FLOTILLA_CUOTA_DANNY:';
 const DANNY_TAIL_NOTE_ = 'FLOTILLA_CUOTAS_DIFERIDAS_DANNY';
+const DANNY_WEEK_DAYS_ = 7;
+const DANNY_ROUND_UP_CENTS_ = 50000;
 const PAYMENT_TOLERANCE_CRC_ = 0.5; // ajuste de centavos por redondeo Uber.
 
 /**
@@ -393,7 +395,7 @@ function dannyPlanRows_(source) {
     const amount = legacyMoney_(row[3]);
     const note = notes[i][3];
     const base = note.startsWith(DANNY_QUOTA_NOTE_) ? JSON.parse(note.slice(DANNY_QUOTA_NOTE_.length)) : null;
-    return [{i,date,week,amount,baseAmount:base?.amount ?? amount,state:String(row[7]||''),
+    return [{i,date,week,amount,baseAmount:base?.amount ?? amount,workedDays:base?.workedDays ?? null,state:String(row[7]||''),
       deferred:notes[i][0]===DANNY_TAIL_NOTE_}];
   });
   return {sheet,values,notes,rows};
@@ -404,40 +406,61 @@ function editDannyQuota_(body, device) {
   if (!vehicle || !bool_(vehicle.PlanIntegracionActiva) || vehicle.PlanSheetTab !== 'S1 Pro') {
     return {ok:false,message:'El plan del S1 Pro no está disponible para editar.'};
   }
-  const date = ymd_(body.fechaProgramada), input = body.cuota;
-  if (typeof input !== 'number' || !Number.isFinite(input) || input < 0) {
-    return {ok:false,message:'Ingresá una cuota válida, igual o mayor a cero.'};
+  const date = ymd_(body.fechaProgramada), workedDays = body.diasTrabajados;
+  if (!Number.isInteger(workedDays) || workedDays < 0 || workedDays > DANNY_WEEK_DAYS_) {
+    return {ok:false,message:'Ingresá los días trabajados de la semana, de 0 a 7.'};
   }
-  const amount = centralRound_(input);
-  const plan = dannyPlanRows_(), {sheet,values,notes,rows} = plan;
-  const original = rows.filter(r=>!r.deferred);
-  const target = original.find(r=>r.date===date), last = original[original.length-1];
-  if (!target || amount > target.baseAmount) return {ok:false,message:'Seleccioná una cuota válida y un monto que no supere su valor original.'};
-  const deferredRows = rows.filter(r=>r.deferred);
-  if (deferredRows.length>1 || (deferredRows.length && deferredRows[0].i<=last.i)) {
-    return {ok:false,message:'Revisá la posición de la cuota diferida en el plan.'};
+  const {sheet,values,notes,rows} = dannyPlanRows_();
+  const original = rows.filter(row=>!row.deferred);
+  const target = original.find(row=>row.date===date), last = original[original.length-1];
+  const weeklyCap = Math.round(num_(vehicle.CuotaSemanal)*100);
+  if (!target || weeklyCap<=0) return {ok:false,message:'Seleccioná una semana válida del plan de Danny.'};
+  const baseCents = Math.round(target.baseAmount*100);
+  const roundedCents = Math.ceil(baseCents*workedDays/(DANNY_WEEK_DAYS_*DANNY_ROUND_UP_CENTS_))*DANNY_ROUND_UP_CENTS_;
+  const amount = Math.min(baseCents,roundedCents)/100;
+  const oldTail = rows.filter(row=>row.deferred);
+  const firstTailIndex = oldTail[0]?.i ?? values.length;
+  const baseDate = new Date(last.date+'T00:00:00Z').getTime();
+  const tailDateAt = index => Utilities.formatDate(new Date(baseDate+(index+1)*604800000),'UTC','yyyy-MM-dd');
+  const dueDate = tailDateAt(0);
+  if (firstTailIndex<=last.i || oldTail.some((row,i)=>row.i!==firstTailIndex+i||row.date!==tailDateAt(i)||row.week!==last.week+i+1)) {
+    return {ok:false,message:'Revisá la posición de las cuotas diferidas en el plan.'};
   }
-  const tail = deferredRows[0];
-  const tailDate = new Date(last.date+'T00:00:00Z');
-  tailDate.setUTCDate(tailDate.getUTCDate()+7);
-  const dueDate = Utilities.formatDate(tailDate,'UTC','yyyy-MM-dd');
-  if (tail && tail.date !== dueDate) return {ok:false,message:'La cuota diferida tiene otra fecha. Revisá el final del plan antes de editar.'};
+  const previousDeferred = oldTail.reduce((sum,row)=>sum+Math.round(row.amount*100),0);
+  const delta = centralRound_(target.amount-amount);
+  const deferredCents = previousDeferred+Math.round(delta*100);
+  if (deferredCents<0) return {ok:false,message:'El saldo de las cuotas diferidas requiere revisión.'};
+  const deferred = deferredCents/100;
+  const tailCount = Math.ceil(deferredCents/weeklyCap);
+  const amountAt = i => Math.max(0,Math.min(weeklyCap,deferredCents-i*weeklyCap))/100;
+  const result = {ok:true,amount,deferred,dueDate,tailCount,lastDueDate:tailCount?tailDateAt(tailCount-1):null};
+  const unchangedSchedule = tailCount===oldTail.length && oldTail.every((row,i)=>row.amount===amountAt(i));
+  if (amount===target.amount && unchangedSchedule) return result;
+
   const main = SpreadsheetApp.openById(mainSpreadsheetId_());
-  const received = sumReceived_(main,DANNY_VEHICLE_ID_,date);
-  if (amount === target.amount) return {ok:true,amount, deferred:tail?.amount||0,dueDate};
-  if (amount < received-.005 || (!pendingStatus_(target.state) && received <= .005 && target.amount>0)) {
+  const receipts = new Map();
+  sheetObjects_(main.getSheetByName('Pagos_Reales')).forEach(payment=>{
+    if (String(payment.VehicleID)!==DANNY_VEHICLE_ID_) return;
+    const paidDate = ymd_(payment.FechaProgramada);
+    receipts.set(paidDate,(receipts.get(paidDate)||0)+Math.round(num_(payment.MontoRecibido)*100));
+  });
+  const received = (receipts.get(date)||0)/100;
+  if (amount<received-.005 || (!pendingStatus_(target.state) && received<=.005 && target.amount>0)) {
     return {ok:false,message:'La cuota no se puede reducir por debajo de lo recibido ni editar si ya figura pagada fuera de Flotilla.'};
   }
   const uber = main.getSheetByName('Uber_Semanas');
-  const statement = sheetObjects_(uber).filter(r=>String(r.VehicleID)===DANNY_VEHICLE_ID_);
-  if (statement.some(r=>ymd_(r.FechaProgramada)>date)) {
-    return {ok:false,message:'Esta cuota corresponde a una semana anterior a un registro de Uber. Elegí una semana sin registros posteriores.'};
+  const statement = sheetObjects_(uber).filter(row=>String(row.VehicleID)===DANNY_VEHICLE_ID_);
+  if (statement.some(row=>ymd_(row.FechaProgramada)>date)) {
+    return {ok:false,message:'Esta cuota es anterior a otro registro de Uber. Elegí una semana sin registros posteriores.'};
   }
-  const delta = centralRound_(target.amount-amount);
-  const deferred = centralRound_((tail?.amount||0)+delta);
-  const deferredReceived = sumReceived_(main,DANNY_VEHICLE_ID_,dueDate);
-  if (deferred < 0 || deferred < deferredReceived-.005) {
-    return {ok:false,message:'La cuota diferida ya tiene pagos que superan el nuevo monto.'};
+  const slots = Math.max(oldTail.length,tailCount);
+  for (let i=0;i<slots;i++) {
+    const paidCents = receipts.get(tailDateAt(i))||0;
+    if (paidCents>Math.round(amountAt(i)*100)) return {ok:false,message:'Hay pagos aplicados a una semana diferida que superan el nuevo monto de esa semana.'};
+    const row = values[firstTailIndex+i];
+    if (i>=oldTail.length && (row?.some(value=>value!=='') || notes[firstTailIndex+i]?.some(Boolean))) {
+      return {ok:false,message:'Hay otros datos debajo del plan. Liberá las filas antes de agregar más cuotas.'};
+    }
   }
   const row = values[target.i];
   const oldNote = notes[target.i][3];
@@ -446,9 +469,10 @@ function editDannyQuota_(body, device) {
     {amount:target.amount,fee:oldFee,net:oldNet};
   const fee = Math.min(base.fee,amount);
   const feeDelta = centralRound_(oldFee-fee), netDelta = centralRound_(delta-feeDelta);
-  const tailFee = centralRound_((tail ? legacyMoney_(values[tail.i][4]) : 0)+feeDelta);
-  if (tailFee < 0 || tailFee > deferred) return {ok:false,message:'El desglose de la cuota diferida requiere revisión.'};
-  const lastIndex = tail?.i ?? values.length;
+  let remainingFee = oldTail.reduce((sum,entry)=>sum+Math.round(legacyMoney_(values[entry.i][4])*100),0)+Math.round(feeDelta*100);
+  if (remainingFee<0 || remainingFee>deferredCents) return {ok:false,message:'El desglose de las cuotas diferidas requiere revisión.'};
+  let remainingPrincipal = deferredCents-remainingFee;
+  const lastIndex = firstTailIndex+slots-1;
   const endRow = lastIndex+9;
   if (endRow>sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(),endRow-sheet.getMaxRows());
   const write = sheet.getRange(target.i+9,1,lastIndex-target.i+1,8);
@@ -467,14 +491,29 @@ function editDannyQuota_(body, device) {
   put(target.i,4,dannyMoneyCell_(fee));
   put(target.i,5,dannyMoneyCell_(Math.max(0,centralRound_(base.net-((base.amount-base.fee)-(amount-fee))))));
   put(target.i,7,received>=amount-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente');
-  if (deferred > 0) {
-    const principal = dannyMoneyCell_(centralRound_(deferred-tailFee));
-    [last.week+1,dueDate,principal,dannyMoneyCell_(deferred),dannyMoneyCell_(tailFee),principal,dannyMoneyCell_(0),
-      deferredReceived>=deferred-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente']
-      .forEach((value,i)=>put(lastIndex,i,value));
-  } else for(let i=0;i<8;i++) put(lastIndex,i,'');
+  const tailNotes = [];
+  for (let i=0;i<slots;i++) {
+    const index = firstTailIndex+i, due = tailDateAt(i), installment = amountAt(i);
+    if (i>=tailCount) {
+      for (let col=0;col<8;col++) put(index,col,'');
+      tailNotes.push(['']);
+      continue;
+    }
+    const feeCents = Math.min(remainingFee,Math.round(installment*100));
+    const principal = Math.round(installment*100)-feeCents;
+    const previousPrincipal = remainingPrincipal;
+    remainingFee -= feeCents;
+    remainingPrincipal -= principal;
+    const paid = (receipts.get(due)||0)/100;
+    [last.week+i+1,due,dannyMoneyCell_(previousPrincipal/100),dannyMoneyCell_(installment),
+      dannyMoneyCell_(feeCents/100),dannyMoneyCell_(principal/100),dannyMoneyCell_(remainingPrincipal/100),
+      paid>=installment-PAYMENT_TOLERANCE_CRC_?'Pagado':'Pendiente'].forEach((value,col)=>put(index,col,value));
+    tailNotes.push([DANNY_TAIL_NOTE_]);
+  }
 
-  const quotaNote = sheet.getRange(target.i+9,4), tailNote = sheet.getRange(endRow,1);
+  const quotaNote = sheet.getRange(target.i+9,4);
+  const tailNote = slots ? sheet.getRange(firstTailIndex+9,1,slots,1) : null;
+  const previousTailNotes = tailNote?.getNotes();
   const box = sheet.getRange('B5'), oldBox = box.getValue();
   const uberValues = statement.some(r=>ymd_(r.FechaProgramada)===date) ? uber.getDataRange().getValues() : [];
   const uberIndex = uberValues.findIndex((r,i)=>i>0&&String(r[1])===DANNY_VEHICLE_ID_&&ymd_(r[4])===date);
@@ -482,8 +521,8 @@ function editDannyQuota_(body, device) {
   const previousSaved = savedRange?.getValues();
   try {
     write.setValues(next);
-    quotaNote.setNote(DANNY_QUOTA_NOTE_+JSON.stringify(base));
-    tailNote.setNote(deferred>0?DANNY_TAIL_NOTE_:'');
+    quotaNote.setNote(DANNY_QUOTA_NOTE_+JSON.stringify({...base,workedDays}));
+    if (tailNote) tailNote.setNotes(tailNotes);
     if (savedRange) {
       const [oldQuota,oldBalance,available] = previousSaved[0];
       const state = received>=amount-PAYMENT_TOLERANCE_CRC_?'PAGADA':date<operationalTuesday_()?'CERRADA_PENDIENTE':'PENDIENTE';
@@ -494,13 +533,13 @@ function editDannyQuota_(body, device) {
   } catch (error) {
     write.setValues(backup);
     quotaNote.setNote(oldNote);
-    tailNote.setNote(notes[lastIndex]?.[0]||'');
+    if (tailNote) tailNote.setNotes(previousTailNotes);
     if (savedRange) { savedRange.setValues(previousSaved); box.setValue(oldBox); }
     SpreadsheetApp.flush();
     throw error;
   }
-  log_('CUOTA',DANNY_VEHICLE_ID_,'EDIT_QUOTA',JSON.stringify({date,before:target.amount,amount,dueDate,deferred}),device);
-  return {ok:true,amount,deferred,dueDate};
+  log_('CUOTA',DANNY_VEHICLE_ID_,'EDIT_QUOTA',JSON.stringify({date,before:target.amount,workedDays,amount,dueDate,deferred,tailCount}),device);
+  return result;
 }
 
 function pendingDueObligations_(rows,todayIso){
