@@ -605,7 +605,7 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
 */
 (() => {
   const backendNetworkV34 = backend;
-  const SNAPSHOT_KEY_V34 = 'flotilla_bootstrap_snapshot_v34';
+  const SNAPSHOT_KEY_V34 = SESSION_SNAPSHOT_KEY;
   let bootstrapOverrideV34 = null;
   let backgroundRefreshRunningV34 = false;
   let planBackgroundRunningV34 = false;
@@ -837,6 +837,7 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
   };
 
   submitLogin = async function() {
+    if ($('loginButton').disabled) return;
     const pin = $('loginPin').value.trim();
     const token = $('loginToken').value.trim();
     if (!pin) return authMsg('Ingresá el PIN.');

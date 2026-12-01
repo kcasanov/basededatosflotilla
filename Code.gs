@@ -3,6 +3,7 @@ const PLAN_PAGOS_FALLBACK_ID = '1OA-K2pNfP5GEhRDKhm4H4LBZBpNhWhbj0DnTMngjWq4';
 const MAX_FAILS_BEFORE_TOKEN = 2;
 const TOKEN_TTL_MIN = 10;
 const SESSION_PREFIX = 'session_';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const TZ = 'America/Costa_Rica';
 const PAYMENT_TOLERANCE_CRC_ = 0.5; // ajuste de centavos por redondeo Uber.
 
@@ -24,6 +25,7 @@ function doPost(e) {
       case 'login': result = login_(body); break;
       case 'requestToken': result = requestToken_(body); break;
       case 'validateSession': result = validateSession_(body); break;
+      case 'logout': result = logout_(body); break;
       case 'bootstrap': result = protected_(body, bootstrap_); break;
       case 'markPayment': result = protected_(body, markPayment_); break;
       case 'unmarkPayment': result = protected_(body, unmarkPayment_); break;
@@ -111,11 +113,21 @@ function login_(body) {
       log_('AUTH',device,'TOKEN_FAIL','PIN correcto pero token ausente/incorrecto');
       return {ok:false,tokenRequired:true,message:'Ingresá el token temporal enviado al correo autorizado.'};
     }
-    cache_().remove('token_'+device);
   }
+  const session = randomSession_();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return {ok:false, message:'Otro movimiento está en curso. Intentá ingresar nuevamente.'};
+  try {
+    const now = Date.now();
+    if (tokenRequired && cache_().get('token_'+device) !== hash_(suppliedToken)) {
+      return {ok:false,tokenRequired:true,message:'El token temporal ya se usó o venció. Solicitá otro.'};
+    }
+    const expired = sessionProperties_(p).filter(({data}) => !sessionIsCurrent_(data, now));
+    expired.forEach(({key}) => p.deleteProperty(key));
+    p.setProperty(SESSION_PREFIX+hash_(session), JSON.stringify({device, createdAt:now, lastSeen:now}));
+    if (tokenRequired) cache_().remove('token_'+device);
+  } finally { lock.releaseLock(); }
   cache_().remove(failKey); cache_().remove(tokenModeKey);
-  const session=randomSession_();
-  props_().setProperty(SESSION_PREFIX+hash_(session),JSON.stringify({device:device,createdAt:Date.now(),lastSeen:Date.now()}));
   log_('AUTH',device,'LOGIN_OK','Sesión iniciada');
   return {ok:true,sessionToken:session};
 }
@@ -137,17 +149,68 @@ function issueToken_(device,email){
     return true;
   }catch(e){log_('AUTH',device,'TOKEN_SEND_ERROR',String(e));return false;}
 }
-function validateSession_(body){
-  const session=String(body.sessionToken||''),device=safeDevice_(body.deviceId); if(!session)return{ok:false};
-  const key=SESSION_PREFIX+hash_(session),raw=props_().getProperty(key); if(!raw)return{ok:false};
-  try{const data=JSON.parse(raw);if(data.device!==device)return{ok:false};data.lastSeen=Date.now();props_().setProperty(key,JSON.stringify(data));return{ok:true};}
-  catch(e){props_().deleteProperty(key);return{ok:false};}
+function readSession_(raw) {
+  try {
+    const data = JSON.parse(raw);
+    return data && typeof data.device === 'string' ? data : null;
+  } catch (_) { return null; }
 }
+
+function sessionProperties_(properties) {
+  return Object.entries(properties.getProperties())
+    .filter(([key]) => /^session_[0-9a-f]{64}$/.test(key))
+    .map(([key,raw]) => ({key, data:readSession_(raw)}));
+}
+
+function sessionIsCurrent_(data, now) {
+  const createdAt = Number(data && (data.createdAt || data.lastSeen));
+  return Number.isFinite(createdAt) && createdAt > 0 && now >= createdAt && now - createdAt < SESSION_TTL_MS;
+}
+
+function validateSession_(body) {
+  const token = String(body.sessionToken || '');
+  if (!token) return {ok:false};
+  const key = SESSION_PREFIX + hash_(token);
+  const p = props_();
+  const raw = p.getProperty(key);
+  if (!raw) return {ok:false};
+  const data = readSession_(raw);
+  if (!sessionIsCurrent_(data, Date.now())) {
+    p.deleteProperty(key);
+    return {ok:false};
+  }
+  return {ok:data.device === safeDevice_(body.deviceId)};
+}
+
+function logout_(body) {
+  const token = String(body.sessionToken || '');
+  if (token) {
+    const p = props_();
+    const key = SESSION_PREFIX + hash_(token);
+    const data = readSession_(p.getProperty(key));
+    if (data && data.device === safeDevice_(body.deviceId)) p.deleteProperty(key);
+  }
+  return {ok:true};
+}
+
+// Run only from the Apps Script editor to retain up to five current logins.
+function reducirSesionesFlotillaACinco() {
+  const p = props_(), now = Date.now(), lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const all = sessionProperties_(p);
+    const keep = new Set(all.filter(s => sessionIsCurrent_(s.data, now))
+      .sort((a,b) => Number(b.data.lastSeen || b.data.createdAt) - Number(a.data.lastSeen || a.data.createdAt))
+      .slice(0,5).map(s => s.key));
+    all.forEach(s => { if (!keep.has(s.key)) p.deleteProperty(s.key); });
+    Logger.log('Sesiones conservadas: '+keep.size+'. Sesiones quitadas: '+(all.length-keep.size)+'.');
+    return {kept:keep.size, removed:all.length-keep.size};
+  } finally { lock.releaseLock(); }
+}
+
 function protected_(body,handler){
-  const session=String(body.sessionToken||''),device=safeDevice_(body.deviceId); if(!session)return{ok:false,authRequired:true,message:'Sesión no válida.'};
-  const key=SESSION_PREFIX+hash_(session),raw=props_().getProperty(key); if(!raw)return{ok:false,authRequired:true,message:'Sesión no válida.'};
-  try{const data=JSON.parse(raw);if(data.device!==device)return{ok:false,authRequired:true,message:'La sesión pertenece a otro dispositivo.'};data.lastSeen=Date.now();props_().setProperty(key,JSON.stringify(data));}
-  catch(e){props_().deleteProperty(key);return{ok:false,authRequired:true,message:'Sesión no válida.'};}
+  const device = safeDevice_(body.deviceId);
+  if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
   if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
