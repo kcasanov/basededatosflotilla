@@ -13,6 +13,7 @@ const INTEREST_FACTOR = 0.006;
 const APP_BASE = location.pathname.startsWith('/kcasanova/baseflotilla') ? '/kcasanova/baseflotilla' : '';
 const BACKEND_URL = APP_BASE + '/api';
 const SESSION_KEY = 'flotilla_session';
+const SESSION_SNAPSHOT_KEY = 'flotilla_bootstrap_snapshot_v34';
 const DEVICE_KEY = 'flotilla_device_id';
 
 let months = 36;
@@ -159,7 +160,13 @@ async function backend(action, payload = {}) {
     body: JSON.stringify({ action, deviceId: getDeviceId(), ...payload })
   });
   if (!res.ok) throw new Error('HTTP_' + res.status);
-  return await res.json();
+  const result = await res.json();
+  if (result.authRequired && payload.sessionToken &&
+      payload.sessionToken === sessionStorage.getItem(SESSION_KEY)) {
+    lockApp();
+    authMsg('La sesión terminó. Ingresá el PIN nuevamente.');
+  }
+  return result;
 }
 
 function mapPriority(v) {
@@ -974,7 +981,32 @@ function unlockApp() {
   document.body.classList.remove('auth-locked'); $('authGate').classList.add('hidden'); $('appShell').style.display = ''; renderAll();
 }
 function lockApp() {
-  sessionStorage.removeItem(SESSION_KEY); document.body.classList.add('auth-locked'); $('authGate').classList.remove('hidden');
+  sessionStorage.removeItem(SESSION_KEY);
+  sessionStorage.removeItem(SESSION_SNAPSHOT_KEY);
+  stopGlobalFundingPoller();
+  document.body.classList.add('auth-locked');
+  $('authGate').classList.remove('hidden');
+}
+async function closeFlotillaSession() {
+  const button = $('logoutButton');
+  if (button.disabled) return;
+  const sessionToken = sessionStorage.getItem(SESSION_KEY);
+  lockApp();
+  setTokenRequired(false);
+  authMsg('Cerrando sesión…', true);
+  if (!sessionToken) return;
+  button.disabled = true;
+  $('loginButton').disabled = true;
+  try {
+    const result = await backend('logout', {sessionToken});
+    if (!result.ok) throw new Error('No se confirmó el cierre remoto.');
+    authMsg('Sesión cerrada.', true);
+  } catch (_) {
+    authMsg('Sesión cerrada en este navegador. El acceso en el servidor vence automáticamente.');
+  } finally {
+    button.disabled = false;
+    $('loginButton').disabled = false;
+  }
 }
 async function validateExistingSession() {
   const token = sessionStorage.getItem(SESSION_KEY); if (!token) return false;
@@ -994,6 +1026,7 @@ async function requestSecurityToken() {
   catch (e) { authMsg('No se pudo contactar el backend.'); }
 }
 async function submitLogin() {
+  if ($('loginButton').disabled) return;
   const pin = $('loginPin').value.trim(), token = $('loginToken').value.trim();
   if (!pin) { authMsg('Ingresá el PIN.'); return; }
   $('loginButton').disabled = true; authMsg('Validando…', true);
@@ -1010,6 +1043,8 @@ async function submitLogin() {
 }
 
 function bindAuthUI() {
+  const logoutButton = $('logoutButton');
+  if (logoutButton) logoutButton.onclick = closeFlotillaSession;
   const button = $('loginButton');
   if (button && !button.dataset.authBound) {
     button.dataset.authBound = '1';

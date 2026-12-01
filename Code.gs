@@ -3,6 +3,7 @@ const PLAN_PAGOS_FALLBACK_ID = '1OA-K2pNfP5GEhRDKhm4H4LBZBpNhWhbj0DnTMngjWq4';
 const MAX_FAILS_BEFORE_TOKEN = 2;
 const TOKEN_TTL_MIN = 10;
 const SESSION_PREFIX = 'session_';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const TZ = 'America/Costa_Rica';
 const PAYMENT_TOLERANCE_CRC_ = 0.5; // ajuste de centavos por redondeo Uber.
 
@@ -24,6 +25,7 @@ function doPost(e) {
       case 'login': result = login_(body); break;
       case 'requestToken': result = requestToken_(body); break;
       case 'validateSession': result = validateSession_(body); break;
+      case 'logout': result = logout_(body); break;
       case 'bootstrap': result = protected_(body, bootstrap_); break;
       case 'markPayment': result = protected_(body, markPayment_); break;
       case 'unmarkPayment': result = protected_(body, unmarkPayment_); break;
@@ -37,6 +39,7 @@ function doPost(e) {
       case 'syncCentral': result = {ok:true,disabled:true,message:'Sincronización pausada.'}; break;
       case 'syncGlobalAccount': result = protected_(body, syncCentralAction_); break;
       case 'getGlobalFundingStatus': result = protected_(body, globalFundingStatusAction_); break;
+      case 'syncManagedGlobal': result = protected_(body, managedGlobalAction_); break;
       default: result = {ok:false, message:'Acción no válida'};
     }
     return json_(result);
@@ -110,11 +113,21 @@ function login_(body) {
       log_('AUTH',device,'TOKEN_FAIL','PIN correcto pero token ausente/incorrecto');
       return {ok:false,tokenRequired:true,message:'Ingresá el token temporal enviado al correo autorizado.'};
     }
-    cache_().remove('token_'+device);
   }
+  const session = randomSession_();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return {ok:false, message:'Otro movimiento está en curso. Intentá ingresar nuevamente.'};
+  try {
+    const now = Date.now();
+    if (tokenRequired && cache_().get('token_'+device) !== hash_(suppliedToken)) {
+      return {ok:false,tokenRequired:true,message:'El token temporal ya se usó o venció. Solicitá otro.'};
+    }
+    const expired = sessionProperties_(p).filter(({data}) => !sessionIsCurrent_(data, now));
+    expired.forEach(({key}) => p.deleteProperty(key));
+    p.setProperty(SESSION_PREFIX+hash_(session), JSON.stringify({device, createdAt:now, lastSeen:now}));
+    if (tokenRequired) cache_().remove('token_'+device);
+  } finally { lock.releaseLock(); }
   cache_().remove(failKey); cache_().remove(tokenModeKey);
-  const session=randomSession_();
-  props_().setProperty(SESSION_PREFIX+hash_(session),JSON.stringify({device:device,createdAt:Date.now(),lastSeen:Date.now()}));
   log_('AUTH',device,'LOGIN_OK','Sesión iniciada');
   return {ok:true,sessionToken:session};
 }
@@ -136,18 +149,69 @@ function issueToken_(device,email){
     return true;
   }catch(e){log_('AUTH',device,'TOKEN_SEND_ERROR',String(e));return false;}
 }
-function validateSession_(body){
-  const session=String(body.sessionToken||''),device=safeDevice_(body.deviceId); if(!session)return{ok:false};
-  const key=SESSION_PREFIX+hash_(session),raw=props_().getProperty(key); if(!raw)return{ok:false};
-  try{const data=JSON.parse(raw);if(data.device!==device)return{ok:false};data.lastSeen=Date.now();props_().setProperty(key,JSON.stringify(data));return{ok:true};}
-  catch(e){props_().deleteProperty(key);return{ok:false};}
+function readSession_(raw) {
+  try {
+    const data = JSON.parse(raw);
+    return data && typeof data.device === 'string' ? data : null;
+  } catch (_) { return null; }
 }
+
+function sessionProperties_(properties) {
+  return Object.entries(properties.getProperties())
+    .filter(([key]) => /^session_[0-9a-f]{64}$/.test(key))
+    .map(([key,raw]) => ({key, data:readSession_(raw)}));
+}
+
+function sessionIsCurrent_(data, now) {
+  const createdAt = Number(data && (data.createdAt || data.lastSeen));
+  return Number.isFinite(createdAt) && createdAt > 0 && now >= createdAt && now - createdAt < SESSION_TTL_MS;
+}
+
+function validateSession_(body) {
+  const token = String(body.sessionToken || '');
+  if (!token) return {ok:false};
+  const key = SESSION_PREFIX + hash_(token);
+  const p = props_();
+  const raw = p.getProperty(key);
+  if (!raw) return {ok:false};
+  const data = readSession_(raw);
+  if (!sessionIsCurrent_(data, Date.now())) {
+    p.deleteProperty(key);
+    return {ok:false};
+  }
+  return {ok:data.device === safeDevice_(body.deviceId)};
+}
+
+function logout_(body) {
+  const token = String(body.sessionToken || '');
+  if (token) {
+    const p = props_();
+    const key = SESSION_PREFIX + hash_(token);
+    const data = readSession_(p.getProperty(key));
+    if (data && data.device === safeDevice_(body.deviceId)) p.deleteProperty(key);
+  }
+  return {ok:true};
+}
+
+// Run only from the Apps Script editor to retain up to five current logins.
+function reducirSesionesFlotillaACinco() {
+  const p = props_(), now = Date.now(), lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const all = sessionProperties_(p);
+    const keep = new Set(all.filter(s => sessionIsCurrent_(s.data, now))
+      .sort((a,b) => Number(b.data.lastSeen || b.data.createdAt) - Number(a.data.lastSeen || a.data.createdAt))
+      .slice(0,5).map(s => s.key));
+    all.forEach(s => { if (!keep.has(s.key)) p.deleteProperty(s.key); });
+    Logger.log('Sesiones conservadas: '+keep.size+'. Sesiones quitadas: '+(all.length-keep.size)+'.');
+    return {kept:keep.size, removed:all.length-keep.size};
+  } finally { lock.releaseLock(); }
+}
+
 function protected_(body,handler){
-  const session=String(body.sessionToken||''),device=safeDevice_(body.deviceId); if(!session)return{ok:false,authRequired:true,message:'Sesión no válida.'};
-  const key=SESSION_PREFIX+hash_(session),raw=props_().getProperty(key); if(!raw)return{ok:false,authRequired:true,message:'Sesión no válida.'};
-  try{const data=JSON.parse(raw);if(data.device!==device)return{ok:false,authRequired:true,message:'La sesión pertenece a otro dispositivo.'};data.lastSeen=Date.now();props_().setProperty(key,JSON.stringify(data));}
-  catch(e){props_().deleteProperty(key);return{ok:false,authRequired:true,message:'Sesión no válida.'};}
-  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount'].includes(String(body.action))) {
+  const device = safeDevice_(body.deviceId);
+  if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
+  if (['markPayment','unmarkPayment','saveUberWeek','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
     try{return handler(body,device);}finally{lock.releaseLock();}
@@ -176,7 +240,9 @@ function markPayment_(body,device){
   sh.appendRow([pagoId,body.planId||'',vehicleId,date,body.fechaReal||Utilities.formatDate(now,TZ,'yyyy-MM-dd'),expected,amount,state,body.nota||'',now,now,body.origen||'MANUAL',body.uberSemanaId||'']);
   syncLegacyStatusForPayment_(vehicleId,date,expected);
   log_('PAGO',pagoId,'ADD_PAYMENT',JSON.stringify({vehicleId:vehicleId,amount:amount,requested:requested,origin:body.origen||'MANUAL'}),device);
-  return{ok:true,pagoId:pagoId,amountApplied:amount,totalReceived:after,pending:expected>0&&expected-after>PAYMENT_TOLERANCE_CRC_?Math.max(0,expected-after):0,status:state};
+  const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
+    [managedGlobalWeek_({FechaProgramada:date, FechaReal:body.fechaReal, CreatedAt:now})]);
+  return{ok:true,pagoId:pagoId,amountApplied:amount,totalReceived:after,pending:expected>0&&expected-after>PAYMENT_TOLERANCE_CRC_?Math.max(0,expected-after):0,status:state,globalDistribution};
 }
 function unmarkPayment_(body,device){
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()),sh=ss.getSheetByName('Pagos_Reales'),data=sh.getDataRange().getValues(),pagoId=String(body.pagoId||'');
@@ -202,8 +268,11 @@ function unmarkPayment_(body,device){
       }catch(err){
         globalAdjustment={ok:false,weekDate:realDate||'',error:String(err&&err.message||err)};
       }
+      const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicleObjectById_(vehicleId)),
+        [managedGlobalWeek_({FechaProgramada:date, FechaReal:realDate, CreatedAt:data[r][9]})]);
       return{
         ok:true,
+        globalDistribution,
         globalAdjustment:globalAdjustment,
         warning:globalAdjustment&&globalAdjustment.ok===false
           ? 'El pago se reversó, pero quedó pendiente revisar el ajuste del archivo global.'
@@ -305,6 +374,12 @@ function saveUberWeek_(body,device){
   for(const key of ['gananciasTotales','devolucionesGastos','ajustesAnteriores','efectivoChofer'])if(!Number.isFinite(Number(body[key])))return{ok:false,message:'Monto inválido: '+key};
   if(date>operationalTuesday_())return{ok:false,message:'No se puede registrar una semana futura.'};
   if(!bool_(vehicle.PlanIntegracionActiva))return{ok:false,message:'La integración del plan está deshabilitada para este vehículo.'};
+  const entity = managedEntity_(vehicle);
+  const runId = 'uber_'+vehicleId+'_'+date;
+  const affectedRuns = new Set([runId, ...later.map(row => String(row.UberSemanaID))]);
+  const affectedPayments = () => sheetObjects_(main.getSheetByName('Pagos_Reales'))
+    .filter(p => affectedRuns.has(String(p.UberSemanaID)));
+  const originalPayments = entity ? affectedPayments() : [];
   const backups=['Pagos_Reales','Uber_Semanas','Historial'].map(name=>backupSheet_(main.getSheetByName(name)));
   const box=tab.getRange('B2:B5'),boxValues=box.getValues();
   const header=tab.getRange(8,1,1,Math.min(26,tab.getLastColumn())).getDisplayValues()[0];
@@ -313,20 +388,25 @@ function saveUberWeek_(body,device){
   const stateValues=stateRange?stateRange.getValues():null;
   try {
     later.slice().reverse().forEach(r=>removeUberRun_(main,String(r.UberSemanaID)));
-    const result=saveUberWeekCore_(body,device);
+    const timingFor = id => originalPayments.find(p => String(p.UberSemanaID) === id);
+    const result=saveUberWeekCore_(body,device,timingFor(runId));
     if(!result.ok)throw new Error(result.message);
     later.forEach(r=>{
-      const replay=saveUberWeekCore_({vehicleId:vehicleId,fechaProgramada:ymd_(r.FechaProgramada),gananciasTotales:r.GananciasTotales,devolucionesGastos:r.DevolucionesGastos,ajustesAnteriores:r.AjustesAnteriores,efectivoChofer:r.EfectivoChofer,ocrTexto:r.OCRTexto},device);
+      const replay=saveUberWeekCore_({vehicleId:vehicleId,fechaProgramada:ymd_(r.FechaProgramada),gananciasTotales:r.GananciasTotales,devolucionesGastos:r.DevolucionesGastos,ajustesAnteriores:r.AjustesAnteriores,efectivoChofer:r.EfectivoChofer,ocrTexto:r.OCRTexto},device,timingFor(String(r.UberSemanaID)));
       if(!replay.ok)throw new Error(replay.message);
     });
     closeUberWeeks_(main,vehicleId);
+    if (entity) {
+      const weeks = originalPayments.concat(affectedPayments()).map(managedGlobalWeek_);
+      result.globalDistribution = managedGlobalSyncSafe_(main, entity, weeks);
+    }
     return result;
   } catch(err) {
     backups.forEach(restoreSheet_);box.setValues(boxValues);if(stateRange)stateRange.setValues(stateValues);
     return{ok:false,message:'La corrección se canceló y se restauraron los datos: '+String(err.message||err)};
   }
 }
-function saveUberWeekCore_(body,device){
+function saveUberWeekCore_(body,device,originalPayment){
   const vehicleId=String(body.vehicleId||''),targetDate=ymd_(body.fechaProgramada); if(!vehicleId||!targetDate)return{ok:false,message:'Vehículo y fecha programada son requeridos.'};
   const vehicle=vehicleObjectById_(vehicleId); if(!vehicle)return{ok:false,message:'Vehículo no encontrado.'};
   if(String(vehicle.TipoCobro||'').toUpperCase()!=='UBER')return{ok:false,message:'Este vehículo no está configurado como Uber.'};
@@ -359,13 +439,15 @@ function saveUberWeekCore_(body,device){
   // Esto evita reabrir semanas históricas que ya estaban Pagadas antes de iniciar esta app.
   let available=rawAvailable; const allocations=[];
   const paymentSheet=main.getSheetByName('Pagos_Reales'),now=new Date();
+  const receivedDate = ymd_(originalPayment?.FechaReal) || Utilities.formatDate(now,TZ,'yyyy-MM-dd');
+  const createdAt = originalPayment?.CreatedAt || now;
   obligations.forEach(o=>{
     if(available<=PAYMENT_TOLERANCE_CRC_)return;
     if(!pendingStatus_(o.legacyState))return;
     const received=sumReceived_(main,vehicleId,o.date),missing=Math.max(0,num_(o.amount)-received); if(missing<=PAYMENT_TOLERANCE_CRC_)return;
     const use=Math.min(missing,available); if(use<=0)return;
     const after=received+use,status=after>=num_(o.amount)-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL',pagoId=Utilities.getUuid();
-    paymentSheet.appendRow([pagoId,o.planId||vehicleId+'|'+o.date,vehicleId,o.date,Utilities.formatDate(now,TZ,'yyyy-MM-dd'),num_(o.amount),use,status,'Aplicado automáticamente desde Uber',now,now,'UBER',uberId]);
+    paymentSheet.appendRow([pagoId,o.planId||vehicleId+'|'+o.date,vehicleId,o.date,receivedDate,num_(o.amount),use,status,'Aplicado automáticamente desde Uber',createdAt,now,'UBER',uberId]);
     allocations.push({date:o.date,week:o.week,amount:use,status:status}); available-=use;
   });
 
