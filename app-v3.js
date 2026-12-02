@@ -95,7 +95,7 @@ renderWeek = function () {
       <td><span class="statuspill ${s.paid ? 'ok' : s.partial ? 'partial' : 'pending'}">${label}</span></td>
       <td>${escapeHtmlV3(r.vehicle)}${r.merged ? ' <span class="statuspill pending">fecha especial</span>' : ''}</td>
       <td>${fmtShort(r.date)}</td><td>${money(r.amount)}</td><td>${money(r.received)}</td><td><b>${money(s.pending)}</b></td><td>${fmtShort(r.realDate)}</td>
-      <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${r.received > 0 ? `<button class="light miniBtn" onclick="removeLastPaymentV3('${encodeURIComponent(r.key)}')">Deshacer último</button>` : ''}${isUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
+      <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${quotaEditButtonV5(r)}${r.received > 0 ? `<button class="light miniBtn" onclick="removeLastPaymentV3('${encodeURIComponent(r.key)}')">Deshacer último</button>` : ''}${isUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
     </tr>`;
   }).join('') : '<tr><td colspan="8">No hay pagos programados para esta semana.</td></tr>';
 
@@ -104,7 +104,7 @@ renderWeek = function () {
     const received = Number(r.received || 0);
     return `<div class="lateItem">
       <div><b>${escapeHtmlV3(r.vehicle)} · pendiente ${money(r.missing)}</b><div class="lateMeta">Debía pagar ${fmtShort(r.date)} · recibido ${money(received)} · ${r.weeksLate} semana${r.weeksLate === 1 ? '' : 's'} de atraso</div></div>
-      <button class="dark" onclick="openPaymentV3('${encodeURIComponent(r.key)}')">Abonar</button>
+      <div class="rowActions"><button class="dark" onclick="openPaymentV3('${encodeURIComponent(r.key)}')">Abonar</button>${quotaEditButtonV5(r)}</div>
     </div>`;
   }).join('') : planDashboardLoadedV3 ? '<div class="placeholder">No hay ingresos atrasados.</div>' : '';
   if (!planDashboardLoadedV3) $('lateList').insertAdjacentHTML('afterbegin',
@@ -130,6 +130,123 @@ function openPaymentV3(encodedKey) {
   $('paymentModal').classList.add('show');
   setTimeout(() => $('paymentAmount').focus(), 50);
 }
+
+let activeQuotaEditV5 = null;
+
+function quotaEditButtonV5(row) {
+  if (!backendCapabilities.editVehicleQuota || row.historicalApplied || row.deferred) return '';
+  const vehicle = contractVehicles.find(v=>v.id===row.vehicleId);
+  if (!vehicle || !(vehicle.weekly>0)) return '';
+  const key = escapeHtmlV3(encodeURIComponent(row.key).replace(/'/g,'%27'));
+  return '<button class="light miniBtn" type="button" onclick="openVehicleQuotaV5(\''+key+'\')">Editar cuota</button>';
+}
+
+async function openVehicleQuotaV5(encodedKey) {
+  const [vehicleId, date]=decodeURIComponent(encodedKey).split('|');
+  const dialog=$('vehicleQuotaDialog'), message=$('vehicleQuotaMessage'), info=$('vehicleQuotaInfo');
+  const fields=$('vehicleQuotaFields');
+  $('vehicleQuotaTitle').textContent='Editar cuota';
+  info.textContent='';
+  message.textContent='Cargando el plan de pagos…';
+  fields.hidden=true;
+  $('vehicleQuotaSave').disabled=true;
+  const request={vehicleId,fechaProgramada:date,sessionToken:sessionStorage.getItem(SESSION_KEY)};
+  activeQuotaEditV5=null;
+  if (!dialog.open) dialog.showModal();
+  try {
+    const plan=await backend('getQuotaEdit',request);
+    if (!dialog.open) return;
+    if (!plan.ok) throw new Error(plan.message||'No se pudo consultar el plan.');
+    if (plan.paidExternally) throw new Error('Esta cuota ya figura pagada en el plan.');
+    activeQuotaEditV5={request,plan};
+    $('vehicleQuotaTitle').textContent='Editar cuota · '+plan.vehicle;
+    info.textContent=fmtShort(plan.date)+' · Original '+money(plan.base)+' · Vigente '+money(plan.current)+' · Recibido '+money(plan.received);
+    $('vehicleQuotaMode').value='amount';
+    $('vehicleQuotaAmount').value=plan.current;
+    $('vehicleQuotaAmount').min=plan.received;
+    $('vehicleQuotaAmount').max=plan.base;
+    $('vehicleQuotaDays').value=plan.workedDays??'';
+    message.textContent='';
+    fields.hidden=false;
+    previewVehicleQuotaV5();
+    $('vehicleQuotaAmount').select();
+  } catch (error) {
+    message.textContent=error.message;
+  }
+}
+
+function vehicleQuotaInputV5() {
+  const plan=activeQuotaEditV5?.plan;
+  if (!plan) return null;
+  const days=$('vehicleQuotaDays').valueAsNumber, amount=$('vehicleQuotaAmount').valueAsNumber;
+  if ($('vehicleQuotaMode').value==='days') {
+    if (!Number.isInteger(days)||days<0||days>7) return null;
+    const cents=Math.round(plan.base*100);
+    return {days,amount:Math.min(cents,Math.ceil(cents*days/(7*50000))*50000)/100};
+  }
+  return Number.isFinite(amount) && amount>=0 && amount<=plan.base ? {amount} : null;
+}
+
+function previewVehicleQuotaV5() {
+  const plan=activeQuotaEditV5?.plan, input=vehicleQuotaInputV5();
+  const days=$('vehicleQuotaMode').value==='days';
+  $('vehicleQuotaByDays').hidden=!days;
+  $('vehicleQuotaByAmount').hidden=days;
+  $('vehicleQuotaDays').disabled=!days;
+  $('vehicleQuotaAmount').disabled=days;
+  const preview=$('vehicleQuotaPreview');
+  const valid=input && input.amount>=plan.received && input.amount!==plan.current;
+  $('vehicleQuotaSave').disabled=!valid;
+  if (!input) {
+    preview.textContent=days?'Ingresá de 0 a 7 días.':'Ingresá un monto válido para la cuota.';
+    return;
+  }
+  if (input.amount<plan.received) {
+    preview.textContent='La cuota debe cubrir los '+money(plan.received)+' ya recibidos.';
+    return;
+  }
+  const deferred=Math.round((plan.deferred+plan.current-input.amount)*100);
+  const parts=deferred>0?Math.ceil(deferred/Math.round(plan.cap*100)):0;
+  preview.textContent='Cuota '+money(input.amount)+(parts ? ' · '+money(deferred/100)+' diferidos en '+parts+' '+(parts===1?'cuota':'cuotas')+' después del '+fmtShort(plan.lastDate) : ' · Sin saldo diferido.');
+}
+
+async function saveVehicleQuotaV5(event) {
+  event.preventDefault();
+  const input=vehicleQuotaInputV5(), selection=activeQuotaEditV5;
+  if (!input || !selection || $('vehicleQuotaSave').disabled) return;
+  const controls=['vehicleQuotaSave','vehicleQuotaClose','vehicleQuotaMode','vehicleQuotaAmount','vehicleQuotaDays'].map($);
+  controls.forEach(control=>control.disabled=true);
+  const dialog=$('vehicleQuotaDialog'), message=$('vehicleQuotaMessage');
+  const keepOpen=event=>event.preventDefault();
+  dialog.addEventListener('cancel',keepOpen);
+  message.textContent='Guardando el plan de pagos…';
+  try {
+    const result=await backend('editVehicleQuota',{...selection.request,cuotaAnterior:selection.plan.current,
+      ...(input.days===undefined?{montoCuota:input.amount}:{diasTrabajados:input.days})});
+    if (!result.ok) throw new Error(result.message||'No se pudo guardar la cuota.');
+    closePaymentV3();
+    const extra=result.tailCount
+      ? ' Diferido '+money(result.deferred)+' desde el '+fmtShort(result.dueDate)+(result.tailCount>1?' hasta el '+fmtShort(result.lastDueDate):'')+'.' : '';
+    try {
+      await loadProductionData();
+      renderAll();
+      window.refreshPlanInBackgroundV34?.();
+    } catch (_) {
+      message.textContent='Cuota guardada.'+extra+' Recargá Flotilla para ver el cambio.';
+      return;
+    }
+    dialog.close();
+    alert('Cuota actualizada a '+money(result.amount)+'.'+extra);
+  } catch (error) {
+    message.textContent=error.message;
+  } finally {
+    dialog.removeEventListener('cancel',keepOpen);
+    controls.forEach(control=>control.disabled=false);
+    previewVehicleQuotaV5();
+  }
+}
+window.openVehicleQuotaV5=openVehicleQuotaV5;
+
 function paymentHistoryHtmlV3(key) {
   const st = paymentState[key];
   const movements = [...(st?.movements || []), ...reversedMovements.filter(m => m.key === key)];
@@ -607,6 +724,11 @@ renderSummary=function(){
 };
 
 function initV3UI(){
+  $('vehicleQuotaForm').addEventListener('submit',saveVehicleQuotaV5);
+  $('vehicleQuotaClose').addEventListener('click',()=>$('vehicleQuotaDialog').close());
+  $('vehicleQuotaMode').addEventListener('change',previewVehicleQuotaV5);
+  $('vehicleQuotaAmount').addEventListener('input',previewVehicleQuotaV5);
+  $('vehicleQuotaDays').addEventListener('input',previewVehicleQuotaV5);
   $('dannyQuotaForm')?.addEventListener('submit',saveDannyQuotaV3);
   $('dannyQuotaDate')?.addEventListener('change',renderDannyQuotaV3);
   $('dannyQuotaDays')?.addEventListener('input',updateDannyQuotaPreviewV3);

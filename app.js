@@ -29,6 +29,7 @@ let cataExpenseConfig = [];
 let contractVehicles = [];
 let planPayments = [];
 let dannyPlan = [];
+let quotaAdjustments = new Map();
 const paymentState = Object.create(null);
 const globalFundingStatusByWeek = Object.create(null);
 const globalFundingStatusRequests = Object.create(null);
@@ -139,7 +140,7 @@ function isPendingStatus(value) {
 function effectivePaymentState(ev) {
   const st = getPaymentState(ev.vehicleId, ev.date);
   if (ev.vehicleId === 'morning' && (ev.date >= MORNING_MANUAL_TRACKING_FROM || st.received > 0)) return st;
-  if (ev.date >= isoDate(operationalTuesday())) return st;
+  if (ev.date >= isoDate(operationalTuesday()) || ev.source === 'quotaAdjustment') return st;
   if (typeof reversedMovements !== 'undefined' && reversedMovements.some(m => m.key === paymentKey(ev.vehicleId, ev.date))) return st;
   if (ev.vehicleId === 's1' && ev.legacyState) {
     return isPendingStatus(ev.legacyState) || ev.amount <= 0
@@ -256,6 +257,16 @@ async function loadProductionData() {
   })).filter(p => p.vehicleId && p.date) : [];
 
   dannyPlan = Array.isArray(r.dannyPlan) ? r.dannyPlan : [];
+  quotaAdjustments = new Map();
+  for (const raw of r.quotaAdjustments || []) {
+    const vehicleId = String(raw.VehicleID || ''), date = normalizeSheetDate(raw.FechaProgramada);
+    if (!vehicleId || !date) continue;
+    if (!quotaAdjustments.has(vehicleId)) quotaAdjustments.set(vehicleId, new Map());
+    quotaAdjustments.get(vehicleId).set(date, {
+      date, amount:Number(raw.CuotaTotal), iva:Number(raw.IVA), insurance:Number(raw.Seguro),
+      originalEnd:normalizeSheetDate(raw.FinOriginal), deferred:raw.Diferida === true || String(raw.Diferida).toUpperCase() === 'TRUE'
+    });
+  }
   Object.keys(paymentState).forEach(k => delete paymentState[k]);
   if (Array.isArray(r.payments)) {
     r.payments.forEach(p => {
@@ -315,12 +326,25 @@ function derivedWeeklyEventsBetween(v, start, end) {
   return out;
 }
 function scheduledEventsForVehicle(v, start, end) {
+  const scheduled = baseScheduledEventsForVehicle(v, start, end);
+  const adjustments = quotaAdjustments.get(v.id);
+  if (!adjustments?.size) return scheduled;
+  const first = isoDate(start), last = isoDate(end);
+  const originalEnd = adjustments.values().next().value.originalEnd;
+  const dates = scheduled.filter(row => (!originalEnd || row.date <= originalEnd) && !adjustments.has(row.date));
+  for (const row of adjustments.values()) {
+    if (row.date < first || row.date > last) continue;
+    dates.push({...row, planId:paymentKey(v.id,row.date), vehicleId:v.id, vehicle:v.name, source:'quotaAdjustment'});
+  }
+  return dates.sort((a,b)=>a.date.localeCompare(b.date));
+}
+function baseScheduledEventsForVehicle(v, start, end) {
   if (v.id === 's1' && dannyPlan.length) {
     const first = isoDate(start), last = isoDate(end);
     return dannyPlan.filter(row=>row.date>=first&&row.date<=last).map(row=>({
       planId:paymentKey(v.id,row.date), vehicleId:v.id, vehicle:v.name,
       date:row.date, amount:row.amount, iva:row.amount*IVA_RATE,
-      insurance:row.deferred?0:WEEKLY_INSURANCE, source:'legacy', legacyState:row.state
+      insurance:row.deferred?0:WEEKLY_INSURANCE, source:'legacy', legacyState:row.state, deferred:row.deferred
     }));
   }
   const plans = plansForVehicle(v.id).filter(p => {
@@ -768,7 +792,10 @@ async function confirmLatePayment() {
 }
 
 function fullScheduleForVehicle(v) {
-  const start = parseDate(v.start), end = parseDate(v.end);
+  const adjustmentDates = [...(quotaAdjustments.get(v.id)?.keys() || [])];
+  if (v.id === 's1') adjustmentDates.push(...dannyPlan.map(row=>row.date));
+  const endDate = [v.end, ...adjustmentDates].filter(Boolean).sort().at(-1);
+  const start = parseDate(v.start), end = parseDate(endDate);
   if (!start || !end) return [];
   return scheduledEventsForVehicle(v, start, end);
 }
