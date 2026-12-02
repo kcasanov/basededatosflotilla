@@ -692,8 +692,14 @@ function jumpToVehicleWeekV3(vehicleId) { weekOffset=0; goToView('semana'); rend
 function openUberFromWeekV3(vehicleId) { goToView('uber'); loadPlanDashboardV3().then(()=>setTimeout(()=>{const el=$('controlCard_'+safeIdV3(vehicleId));if(el)el.scrollIntoView({behavior:'smooth',block:'start'});},80)); }
 
 function downloadUberReceiptV3(vehicleId) {
-  const v=contractVehicles.find(x=>x.id===vehicleId),dash=dashboardCardV3(vehicleId); if(!v||!dash||!dash.summary||!dash.summary.length)return alert('Primero cargá el cuadro actualizado.');
-  const rows=dash.summary, canvas=document.createElement('canvas'); canvas.width=900; canvas.height=650; const c=canvas.getContext('2d');
+  const v = contractVehicles.find(vehicle => vehicle.id === vehicleId);
+  const summary = $('legacySummary_'+safeIdV3(vehicleId));
+  const rows = Array.from(summary?.querySelectorAll('.legacyRow') ?? [], row => [
+    row.firstElementChild?.textContent ?? '',
+    row.lastElementChild?.textContent ?? ''
+  ]);
+  if (!v || !rows.length) return alert('Primero cargá el cuadro actualizado.');
+  const canvas = document.createElement('canvas'); canvas.width=900; canvas.height=650; const c=canvas.getContext('2d');
   c.fillStyle='#090909';c.fillRect(0,0,900,650);c.fillStyle='#d7b928';c.fillRect(0,0,900,105);
   c.fillStyle='#171200';c.font='700 34px Arial';c.fillText(v.name,42,53);c.font='20px Arial';c.fillText(`${v.driver||'Chofer'} · ${v.plate||'Sin placa'}`,42,84);
   let y=140;rows.forEach((r,i)=>{c.fillStyle=i===rows.length-1?'#1c1c1c':'#111';c.fillRect(40,y,820,68);c.fillStyle='#ddd';c.font='22px Arial';c.fillText(String(r[0]||''),65,y+42);c.fillStyle=i===rows.length-1?'#d7b928':'#fff';c.font='700 25px Arial';c.textAlign='right';c.fillText(String(r[1]||''),835,y+42);c.textAlign='left';y+=76;});
