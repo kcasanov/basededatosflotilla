@@ -349,7 +349,7 @@ function centralBuildWeekModel_(weekDate) {
   var personalVehicleIds = {};
   vehicles.forEach(function(v) { personalVehicleIds[String(v.VehicleID || '')] = true; });
   var plans = sheetObjects_(ss.getSheetByName('Plan_Pagos'));
-  var rows = centralScheduledRows_(vehicles, plans, weekDate, true);
+  var rows = centralScheduledRows_(vehicles, plans, weekDate, true, readQuotaAdjustments_(ss));
 
   rows.forEach(function(r) { r.received = sumReceived_(ss, r.vehicleId, r.date); });
   var personalPayments = sheetObjects_(ss.getSheetByName('Pagos_Reales')).filter(function(p) {
@@ -695,7 +695,8 @@ function centralRoundUp500_(value) {
   return Math.ceil((amount - 0.000001) / 500) * 500;
 }
 
-function centralScheduledRows_(vehicles, plans, weekDate, includeDannyPlan) {
+function centralScheduledRows_(vehicles, plans, weekDate, includeDannyPlan, adjustments) {
+  adjustments=adjustments||[];
   var weekStart = new Date(weekDate + 'T00:00:00Z');
   weekStart.setUTCDate(weekStart.getUTCDate() - 1);
   var weekEnd = new Date(weekStart.getTime());
@@ -763,7 +764,19 @@ function centralScheduledRows_(vehicles, plans, weekDate, includeDannyPlan) {
     }
   });
 
-  return rows;
+  if (!adjustments.length) return rows;
+  const first=Utilities.formatDate(weekStart,'UTC','yyyy-MM-dd'), last=Utilities.formatDate(weekEnd,'UTC','yyyy-MM-dd');
+  const ends=new Map(), overrides=new Map(), ids=new Set(vehicles.map(v=>String(v.VehicleID)));
+  adjustments.forEach(row=>{
+    const vehicleId=String(row.VehicleID), date=ymd_(row.FechaProgramada);
+    if (!ids.has(vehicleId) || !date) return;
+    const end=ymd_(row.FinOriginal);
+    if (end) ends.set(vehicleId,end);
+    if (date<first || date>last) return;
+    overrides.set(vehicleId+'|'+date,{vehicleId,date,amount:num_(row.CuotaTotal),iva:num_(row.IVA),insurance:num_(row.Seguro)});
+  });
+  return rows.filter(row=>(!ends.has(row.vehicleId)||row.date<=ends.get(row.vehicleId)) &&
+    !overrides.has(row.vehicleId+'|'+row.date)).concat([...overrides.values()]);
 }
 
 /*
@@ -1025,6 +1038,7 @@ function managedGlobalSync_(main, entity, weeks, settings) {
   });
 
   const plans = pending.size ? sheetObjects_(main.getSheetByName('Plan_Pagos')) : [];
+  const adjustments = pending.size ? readQuotaAdjustments_(main) : [];
   const errors = new Set();
   pending.forEach(week => {
     let incomplete = false;
@@ -1035,7 +1049,7 @@ function managedGlobalSync_(main, entity, weeks, settings) {
       const applicable = enabled.filter(a =>
         (!a.VigenteDesde || week >= ymd_(a.VigenteDesde)) &&
         (!a.VigenteHasta || week <= ymd_(a.VigenteHasta)));
-      const iva = Math.round(centralScheduledRows_(activeVehicles, plans, week).reduce((sum,row) => sum + row.iva, 0) * 100);
+      const iva = Math.round(centralScheduledRows_(activeVehicles, plans, week, false, adjustments).reduce((sum,row) => sum + row.iva, 0) * 100);
       const before = managedGlobalAllocated_(applicable, iva, week, cash.before);
       const total = managedGlobalAllocated_(applicable, iva, week, cash.total);
       total.forEach((cents,source) => {

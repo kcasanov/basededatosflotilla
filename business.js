@@ -90,17 +90,22 @@ function bizCurrentExpenses(rows,tuesday) {
     return Object.assign({},e,{need:bizExpenseNeed(e,rows,tuesday),assigned:0});
   });
 }
+function bizExpensePriority(a,b) {
+  const aOrder=Number(a.order) > 0 ? Number(a.order) : Number.MAX_SAFE_INTEGER;
+  const bOrder=Number(b.order) > 0 ? Number(b.order) : Number.MAX_SAFE_INTEGER;
+  return priorityRank(a.priority)-priorityRank(b.priority) || aOrder-bOrder;
+}
 function bizAllocate(rows,available,debtRecovery) {
   let remaining = Math.max(0,Number(available||0));
-  const regular = rows.filter(function(x){return x.type!=='remainder';}).sort(function(a,b){
-    return priorityRank(a.priority)-priorityRank(b.priority) || Number(a.order||99)-Number(b.order||99);
-  });
+  const ordered=rows.slice().sort(bizExpensePriority);
+  const regular=ordered.filter(e=>e.type!=='remainder');
   regular.forEach(function(e){ e.assigned=Math.min(e.need,remaining); remaining-=e.assigned; });
   const rem = rows.find(function(x){return x.type==='remainder';});
   if(rem){ rem.need=Math.max(0,remaining+Number(debtRecovery||0)); rem.assigned=rem.need; remaining=0; }
-  return rows;
+  return ordered;
 }
 function bizStatusHtml(r) {
+  if (r.amount === 0) return '<span class="statuspill ok">Sin cobro</span>';
   if(r.historicalApplied) return '<span class="statuspill ok">Aplicado en plan</span>';
   const pending=Math.max(0,Number(r.amount||0)-Number(r.received||0));
   if (pending<=.5) return '<span class="statuspill ok">Pagado</span>';
@@ -209,10 +214,10 @@ function renderBusinessWeek() {
   $('bizPending').textContent=money(pending);
   $('bizIncomeBody').innerHTML=rows.length?rows.map(function(r){
     const miss=r.historicalApplied?0:Math.max(0,Number(r.amount||0)-Number(r.received||0));
-    return '<tr><td>'+bizStatusHtml(r)+'</td><td>'+escapeHtmlV3(r.vehicle)+'</td><td>'+fmtShort(r.date)+'</td><td>'+money(r.amount)+'</td><td>'+money(r.received)+'</td><td><b>'+money(miss)+'</b></td><td>'+fmtShort(r.realDate)+'</td><td><button class="dark miniBtn" onclick="openBusinessPaymentV4(\''+encodeURIComponent(r.key)+'\')">'+(r.historicalApplied?'Aplicado en plan':miss<=.5?'Ver pagos':'Abonar')+'</button></td></tr>';
+    return '<tr><td>'+bizStatusHtml(r)+'</td><td>'+escapeHtmlV3(r.vehicle)+'</td><td>'+fmtShort(r.date)+'</td><td>'+money(r.amount)+'</td><td>'+money(r.received)+'</td><td><b>'+money(miss)+'</b></td><td>'+fmtShort(r.realDate)+'</td><td><button class="dark miniBtn" onclick="openBusinessPaymentV4(\''+encodeURIComponent(r.key)+'\')">'+(r.historicalApplied?'Aplicado en plan':miss<=.5?'Ver pagos':'Abonar')+'</button>'+quotaEditButtonV5(r)+'</td></tr>';
   }).join(''):'<tr><td colspan="8">No hay pagos programados para esta semana.</td></tr>';
   $('bizLateList').innerHTML=lateRows.length?lateRows.map(function(r){
-    return '<div class="lateItem"><div><b>'+escapeHtmlV3(r.vehicle)+' · pendiente '+money(r.missing)+'</b><div class="lateMeta">Debía pagar '+fmtShort(r.date)+' · '+r.weeksLate+' semana'+(r.weeksLate===1?'':'s')+' de atraso</div></div><button class="dark" onclick="openBusinessPaymentV4(\''+encodeURIComponent(r.key)+'\')">Abonar</button></div>';
+    return '<div class="lateItem"><div><b>'+escapeHtmlV3(r.vehicle)+' · pendiente '+money(r.missing)+'</b><div class="lateMeta">Debía pagar '+fmtShort(r.date)+' · '+r.weeksLate+' semana'+(r.weeksLate===1?'':'s')+' de atraso</div></div><button class="dark" onclick="openBusinessPaymentV4(\''+encodeURIComponent(r.key)+'\')">Abonar</button>'+quotaEditButtonV5(r)+'</div>';
   }).join(''):'<div class="placeholder">No hay ingresos atrasados de '+managedLabelV5()+'.</div>';
   const allocated=bizAllocate(bizCurrentExpenses(rows,d),cash.operational,cash.debtRecovery);
   renderCataMamiTransferV5(d, allocated);
@@ -235,7 +240,7 @@ function rawBizPeriod(type,periodicity) {
 }
 function renderBusinessExpenseConfig() {
   if(!$('bizExpenseConfigBody')) return;
-  const rows=managedExpenseConfigV5().slice().sort(function(a,b){return priorityRank(a.priority)-priorityRank(b.priority)||Number(a.order||99)-Number(b.order||99);});
+  const rows=managedExpenseConfigV5().slice().sort(bizExpensePriority);
   $('bizExpenseConfigBody').innerHTML=rows.map(function(e){
     const p=rawBizPeriod(e.type,e.periodicity),disabled=(p==='AUTOMATICO'||p==='REMANENTE')?' disabled':'';
     return '<tr data-biz-expense="'+escapeAttrV3(e.id)+'"><td><input data-b="order" type="number" min="1" value="'+Number(e.order||1)+'" style="width:70px"></td><td><input data-b="name" value="'+escapeAttrV3(e.name)+'"></td><td><select data-b="period"><option value="SEMANAL" '+(p==='SEMANAL'?'selected':'')+'>Semanal</option><option value="MENSUAL" '+(p==='MENSUAL'?'selected':'')+'>Mensual</option><option value="AUTOMATICO" '+(p==='AUTOMATICO'?'selected':'')+'>Automático</option><option value="REMANENTE" '+(p==='REMANENTE'?'selected':'')+'>Remanente</option></select></td><td><input data-b="amount" type="number" min="0" step="500" value="'+Number(e.amount||0)+'"'+disabled+'></td><td><select data-b="priority"><option value="CRITICA" '+(e.priority==='critical'?'selected':'')+'>Crítica</option><option value="MEDIA" '+(e.priority==='medium'?'selected':'')+'>Media</option><option value="BAJA" '+(e.priority==='low'?'selected':'')+'>Baja</option></select></td><td><div class="rowActions"><button class="dark miniBtn" onclick="saveBusinessExpenseV4(\''+escapeAttrV3(e.id)+'\')">Guardar</button>'+(e.type==='automatic'||e.type==='remainder'?'':'<button class="light miniBtn" onclick="deleteBusinessExpenseV4(\''+escapeAttrV3(e.id)+'\')">Quitar</button>')+'</div></td></tr>';

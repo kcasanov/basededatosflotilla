@@ -456,6 +456,32 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </div>
 
 
+<dialog id="vehicleQuotaDialog" class="modalCard" style="border:0;max-width:480px" aria-labelledby="vehicleQuotaTitle">
+  <form id="vehicleQuotaForm">
+    <h3 id="vehicleQuotaTitle">Editar cuota</h3>
+    <p id="vehicleQuotaInfo" class="miniNote"></p>
+    <div id="vehicleQuotaFields" hidden>
+      <label for="vehicleQuotaMode">Cómo calcular la cuota</label>
+      <select id="vehicleQuotaMode">
+        <option value="amount">Ingresar el monto</option>
+        <option value="days">Calcular por días trabajados</option>
+      </select>
+      <div id="vehicleQuotaByAmount">
+        <label for="vehicleQuotaAmount">Nueva cuota en colones</label>
+        <input id="vehicleQuotaAmount" type="number" inputmode="decimal" min="0" step="0.01">
+      </div>
+      <div id="vehicleQuotaByDays" hidden>
+        <label for="vehicleQuotaDays">Días trabajados</label>
+        <input id="vehicleQuotaDays" type="number" inputmode="numeric" min="0" max="7" step="1">
+        <div class="miniNote">Semana de 7 días. El monto se redondea hacia arriba a ₡500, hasta la cuota original.</div>
+      </div>
+      <p id="vehicleQuotaPreview" aria-live="polite"></p>
+    </div>
+    <div id="vehicleQuotaMessage" role="status"></div>
+    <div class="actions"><button id="vehicleQuotaClose" class="light" type="button">Cerrar</button><button id="vehicleQuotaSave" class="dark" type="submit" disabled>Guardar ajuste</button></div>
+  </form>
+</dialog>
+
 <dialog id="dannyQuotaDialog" class="modalCard" style="border:0;max-width:480px">
   <form id="dannyQuotaForm">
     <h3>Editar cuota de Danny</h3>
@@ -472,8 +498,8 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-<script src="./app.js?v=11"></script>
-<script src="./app-v3.js?v=16"></script>
+<script src="./app.js?v=12"></script>
+<script src="./app-v3.js?v=17"></script>
 <script src="./expenses.js?v=7"></script>
-<script src="./business.js?v=7"></script>
+<script src="./business.js?v=8"></script>
 </div></body></html>
