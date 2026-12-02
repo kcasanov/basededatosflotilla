@@ -140,7 +140,8 @@ function closePaymentV3() { $('paymentModal').classList.remove('show'); selected
 async function savePaymentV3() {
   if (!selectedPaymentV3) return;
   const row = selectedPaymentV3, amount = Number($('paymentAmount').value || 0), st = getPaymentState(row.vehicleId, row.date), pending = Math.max(0, row.amount - st.received);
-  const paymentIsPersonal = (contractVehicles.find(v => v.id === row.vehicleId)?.entity || 'PERSONAL') === 'PERSONAL';
+  const entity = contractVehicles.find(v => v.id === row.vehicleId)?.entity || 'PERSONAL';
+  const paymentIsPersonal = entity === 'PERSONAL';
   if (!(amount > 0)) return alert('Ingresá un monto mayor a ₡0.');
   if (pending <= .5) return alert('Esta cuota ya está completamente pagada (redondeada al colón).');
   // Permitir redondear hacia arriba a colones. El backend aplica solo el saldo real.
@@ -153,14 +154,21 @@ async function savePaymentV3() {
   const beforeCentral = paymentIsPersonal ? centralFundingSnapshot(fundingTuesday) : null;
   try {
     const after = st.received + amount;
-    const res = await backend('markPayment', {
+    const payment = {
       sessionToken: sessionStorage.getItem(SESSION_KEY), pagoId: row.pendingPaymentId, planId: row.planId || row.key, vehicleId: row.vehicleId,
       fechaProgramada: row.date, fechaReal: realDate, montoEsperado: row.amount, montoRecibido: amount,
       estado: after >= row.amount - .5 ? 'PAGADO' : 'PARCIAL', nota: $('paymentNote').value.trim(), origen: 'MANUAL'
-    });
+    };
+    const res = await submitPaymentV5(payment, entity);
     if (!res.ok) throw new Error(res.message || 'No se pudo registrar el abono');
     closePaymentV3();
     reportManagedPaymentSyncV5(res.globalDistribution);
+    if (res.recovered) {
+      renderAll();
+      window.refreshPlanInBackgroundV34?.();
+      void confirmManagedDistributionV5(payment.sessionToken, entity);
+      return;
+    }
     try {
       await loadProductionData();
       renderAll();
@@ -173,6 +181,40 @@ async function savePaymentV3() {
   } catch (e) { alert(e.message || 'Error registrando el abono'); }
   finally { $('savePaymentButton').disabled = false; }
 }
+async function submitPaymentV5(payment, entity) {
+  try {
+    return await backend('markPayment', payment);
+  } catch (error) {
+    const responseLost = /^HTTP_50[234]$/.test(error.message) ||
+      ['TimeoutError', 'AbortError', 'TypeError', 'SyntaxError'].includes(error.name);
+    if (!responseLost || !['CATA', 'NEGOCIO'].includes(entity)) throw error;
+  }
+
+  let snapshot;
+  try {
+    snapshot = await loadProductionData();
+  } catch (error) {
+    if (error.authRequired) throw error;
+  }
+  const saved = snapshot?.payments?.some(row =>
+    String(row.PagoID) === payment.pagoId && String(row.VehicleID) === payment.vehicleId &&
+    normalizeSheetDate(row.FechaProgramada) === payment.fechaProgramada);
+  if (saved) return {ok:true, recovered:true};
+
+  throw new Error('Se agotó el tiempo de respuesta y no pude confirmar el abono. Podés volver a pulsar Guardar en este mismo formulario: se usará la misma referencia.');
+}
+
+async function confirmManagedDistributionV5(sessionToken, entity) {
+  const pending = {ok:false, pending:true, entity, message:'Abono guardado en Flotilla. Verificando la distribución en el archivo global…'};
+  if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(pending);
+  try {
+    const result = await backend('syncManagedGlobal', {sessionToken, entidad:entity});
+    reportManagedPaymentSyncV5(result);
+  } catch (_) {
+    reportManagedPaymentSyncV5({ok:false, entity, message:'La confirmación del archivo global quedó pendiente.'});
+  }
+}
+
 function reportManagedPaymentSyncV5(result) {
   if (!result) return;
   if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(result);

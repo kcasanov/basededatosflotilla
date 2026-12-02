@@ -124,7 +124,7 @@ function openBusinessPaymentV4(encodedKey) {
 function showManagedGlobalResultV5(result) {
   const output = $('bizGlobalStatus');
   if (!result || !output || (result.entity && result.entity !== activeManagedEntityV5)) return;
-  $('bizGlobalSync').hidden = result.ok;
+  $('bizGlobalSync').hidden = Boolean(result.ok || result.pending);
   if (!result.ok) {
     output.textContent = result.message + (result.detail ? ' ' + result.detail : '');
     return;
