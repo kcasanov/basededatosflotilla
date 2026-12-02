@@ -141,7 +141,7 @@ function quotaEditButtonV5(row) {
   return '<button class="light miniBtn" type="button" onclick="openVehicleQuotaV5(\''+key+'\')">Editar cuota</button>';
 }
 
-async function openVehicleQuotaV5(encodedKey) {
+async function openVehicleQuotaV5(encodedKey, preferDays=false) {
   const [vehicleId, date]=decodeURIComponent(encodedKey).split('|');
   const dialog=$('vehicleQuotaDialog'), message=$('vehicleQuotaMessage'), info=$('vehicleQuotaInfo');
   const fields=$('vehicleQuotaFields');
@@ -161,15 +161,15 @@ async function openVehicleQuotaV5(encodedKey) {
     activeQuotaEditV5={request,plan};
     $('vehicleQuotaTitle').textContent='Editar cuota · '+plan.vehicle;
     info.textContent=fmtShort(plan.date)+' · Original '+money(plan.base)+' · Vigente '+money(plan.current)+' · Recibido '+money(plan.received);
-    $('vehicleQuotaMode').value='amount';
+    $('vehicleQuotaMode').value=preferDays?'days':'amount';
     $('vehicleQuotaAmount').value=plan.current;
-    $('vehicleQuotaAmount').min=plan.received;
+    $('vehicleQuotaAmount').min=plan.minimumAmount??plan.received;
     $('vehicleQuotaAmount').max=plan.base;
     $('vehicleQuotaDays').value=plan.workedDays??'';
     message.textContent='';
     fields.hidden=false;
     previewVehicleQuotaV5();
-    $('vehicleQuotaAmount').select();
+    $(preferDays?'vehicleQuotaDays':'vehicleQuotaAmount').select();
   } catch (error) {
     message.textContent=error.message;
   }
@@ -195,25 +195,32 @@ function previewVehicleQuotaV5() {
   $('vehicleQuotaDays').disabled=!days;
   $('vehicleQuotaAmount').disabled=days;
   const preview=$('vehicleQuotaPreview');
-  const valid=input && input.amount>=plan.received && input.amount!==plan.current;
+  const minimum=plan?.minimumAmount??plan?.received;
+  const valid=input && input.amount>=minimum && input.amount!==plan.current;
   $('vehicleQuotaSave').disabled=!valid;
   if (!input) {
     preview.textContent=days?'Ingresá de 0 a 7 días.':'Ingresá un monto válido para la cuota.';
     return;
   }
-  if (input.amount<plan.received) {
-    preview.textContent='La cuota debe cubrir los '+money(plan.received)+' ya recibidos.';
+  if (input.amount<minimum) {
+    preview.textContent='La cuota debe cubrir los '+money(minimum)+' ya aplicados en otros abonos.';
     return;
   }
   const deferred=Math.round((plan.deferred+plan.current-input.amount)*100);
   const parts=deferred>0?Math.ceil(deferred/Math.round(plan.cap*100)):0;
-  preview.textContent='Cuota '+money(input.amount)+(parts ? ' · '+money(deferred/100)+' diferidos en '+parts+' '+(parts===1?'cuota':'cuotas')+' después del '+fmtShort(plan.lastDate) : ' · Sin saldo diferido.');
+  const release=plan.adjustableUberPaymentId && input.amount<plan.received
+    ? ' · '+money(plan.received-input.amount)+' de Uber quedarán sin aplicar.' : '';
+  preview.textContent='Cuota '+money(input.amount)+(parts ? ' · '+money(deferred/100)+' diferidos en '+parts+' '+(parts===1?'cuota':'cuotas')+' después del '+fmtShort(plan.lastDate) : ' · Sin saldo diferido.')+release;
 }
 
 async function saveVehicleQuotaV5(event) {
   event.preventDefault();
   const input=vehicleQuotaInputV5(), selection=activeQuotaEditV5;
   if (!input || !selection || $('vehicleQuotaSave').disabled) return;
+  const {plan}=selection;
+  const adjustable=plan.adjustableUberPaymentId && input.amount<plan.received;
+  if (adjustable && !confirm('¿Ajustar la cuota a '+money(input.amount)+'? Se liberarán '+money(plan.received-input.amount)+
+    ' del pago aplicado por Uber y quedarán sin aplicar. La diferencia de la cuota se pasará al final del plan.')) return;
   const controls=['vehicleQuotaSave','vehicleQuotaClose','vehicleQuotaMode','vehicleQuotaAmount','vehicleQuotaDays'].map($);
   controls.forEach(control=>control.disabled=true);
   const dialog=$('vehicleQuotaDialog'), message=$('vehicleQuotaMessage');
@@ -221,22 +228,25 @@ async function saveVehicleQuotaV5(event) {
   dialog.addEventListener('cancel',keepOpen);
   message.textContent='Guardando el plan de pagos…';
   try {
-    const result=await backend('editVehicleQuota',{...selection.request,cuotaAnterior:selection.plan.current,
+    const result=await backend('editVehicleQuota',{...selection.request,cuotaAnterior:plan.current,
+      reajustarPagoUberId:adjustable?plan.adjustableUberPaymentId:undefined,
       ...(input.days===undefined?{montoCuota:input.amount}:{diasTrabajados:input.days})});
-    if (!result.ok) throw new Error(result.message||'No se pudo guardar la cuota.');
+    if (!result.ok) throw new Error(result.detail||result.message||'No se pudo guardar la cuota.');
     closePaymentV3();
     const extra=result.tailCount
       ? ' Diferido '+money(result.deferred)+' desde el '+fmtShort(result.dueDate)+(result.tailCount>1?' hasta el '+fmtShort(result.lastDueDate):'')+'.' : '';
+    const release=result.uberReleased>0?' '+money(result.uberReleased)+' de Uber quedaron sin aplicar.':'';
+    const globalWarning=result.globalAdjustment?.ok===false?' Quedó pendiente revisar el archivo global.':'';
     try {
       await loadProductionData();
       renderAll();
       window.refreshPlanInBackgroundV34?.();
     } catch (_) {
-      message.textContent='Cuota guardada.'+extra+' Recargá Flotilla para ver el cambio.';
+      message.textContent='Cuota guardada.'+extra+release+globalWarning+' Recargá Flotilla para ver el cambio.';
       return;
     }
     dialog.close();
-    alert('Cuota actualizada a '+money(result.amount)+'.'+extra);
+    alert('Cuota actualizada a '+money(result.amount)+'.'+extra+release+globalWarning);
   } catch (error) {
     message.textContent=error.message;
   } finally {
@@ -551,12 +561,15 @@ function openDannyQuotaV3() {
   if (!backendCapabilities.editDannyQuota) return alert('Para editar la cuota, actualizá el Apps Script y recargá Flotilla.');
   const dialog = $('dannyQuotaDialog'), select = $('dannyQuotaDate');
   const lastSave = uberWeeksV3.filter(row=>row.vehicleId==='s1').map(row=>row.date).sort().pop() || '';
+  const current = fieldV3(uberFormV3('s1'),'targetDate')?.value;
+  if (backendCapabilities.adjustDannyUberQuota && current && current===lastSave && getPaymentState('s1',current).received>0) {
+    return openVehicleQuotaV5(encodeURIComponent(paymentKey('s1',current)),true);
+  }
   const weeks = dannyPlan.filter(row=>!row.deferred && row.date>=lastSave &&
     (row.amount<row.baseAmount || isPendingStatus(row.state)) &&
     getPaymentState('s1',row.date).received<row.baseAmount-.005);
   if (!weeks.length) return alert('No hay cuotas disponibles para ajustar.');
   select.replaceChildren(...weeks.map(row=>new Option(`Semana ${row.week} · ${fmtShort(row.date)}`,row.date)));
-  const current = fieldV3(uberFormV3('s1'),'targetDate')?.value;
   if (weeks.some(row=>row.date===current)) select.value=current;
   $('dannyQuotaMessage').textContent='';
   renderDannyQuotaV3();
@@ -1266,7 +1279,7 @@ async function reverseMovement(id) {
       await loadProductionData();
       renderAll();
     }
-    if (!r.ok) throw new Error(r.message || 'No se pudo reversar');
+    if (!r.ok) throw new Error(r.detail || r.message || 'No se pudo reversar');
     if (selectedPaymentV3) closePaymentV3();
     applyReversalsV5(r);
     renderAll();
@@ -1297,7 +1310,11 @@ async function reverseMovement(id) {
     } else if (isUber && !r.globalDistribution) {
       alert('Liquidación de Uber reversada. Se actualizaron la cuota y el historial.');
     }
-  }catch(e){alert(e.message);}
+  } catch (error) {
+    alert(error.message==='HTTP_401'
+      ? 'El sitio rechazó la reversa (HTTP 401). Recargá Flotilla y volvé a iniciar sesión si te lo pide.'
+      : error.message);
+  }
 }
 document.addEventListener('DOMContentLoaded',()=>{
   $('moreMovements').onclick=()=>{movementHistoryLimit+=10;renderMovementHistory();};
