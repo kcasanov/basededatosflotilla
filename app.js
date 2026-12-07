@@ -16,6 +16,19 @@ const APP_BASE = location.pathname.startsWith('/kcasanova/baseflotilla') ? '/kca
 const BACKEND_URL = APP_BASE + '/api';
 const SESSION_KEY = 'flotilla_session';
 const SESSION_SNAPSHOT_KEY = 'flotilla_bootstrap_snapshot_v34';
+let sessionRole = '';
+const collectionViews = new Set(['semana','historial']);
+function isCollectionsRole() { return sessionRole === 'collections'; }
+function loginPayload() {
+  if ($('loginMode')?.value === 'collections') {
+    const username = $('loginUsername').value.trim(), password = $('loginPassword').value.trim();
+    if (!username || !password) { authMsg('Ingresá tu usuario y tu clave.'); return null; }
+    return {action:'loginCollections', payload:{username,password}};
+  }
+  const pin = $('loginPin').value.trim(), token = $('loginToken').value.trim();
+  if (!pin) { authMsg('Ingresá el PIN.'); return null; }
+  return {action:'login', payload:{pin,token}};
+}
 const DEVICE_KEY = 'flotilla_device_id';
 
 let months = 36;
@@ -174,7 +187,7 @@ async function backend(action, payload = {}) {
   if (result.authRequired && payload.sessionToken &&
       payload.sessionToken === sessionStorage.getItem(SESSION_KEY)) {
     lockApp();
-    authMsg('La sesión terminó. Ingresá el PIN nuevamente.');
+    authMsg('La sesión terminó. Ingresá nuevamente.');
   }
   return result;
 }
@@ -714,6 +727,7 @@ function renderWeek() {
     <button class="dark" onclick="openLatePayment(${i})">Marcar recibido</button>
   </div>`).join('') : '<div class="placeholder">No hay ingresos atrasados.</div>';
 
+  if (isCollectionsRole()) return;
   const expenses = allocateExpenses(currentExpenses(rows, d), cash.operational, cash.debtRecovery);
   renderExpenseAllocation(expenses, received);
   renderSummary();
@@ -996,6 +1010,7 @@ function monthProjectionSummary() {
   const d = weekDate(); return projectMonth(d.getUTCFullYear(), d.getUTCMonth(), 0, 0);
 }
 function renderSummary() {
+  if (isCollectionsRole()) return;
   const rows = rowsForCurrentWeek(), expected = rows.reduce((s, r) => s + r.amount, 0), received = receivedCashForWeek(weekDate()), lateRows = getLateRows(), late = lateRows.reduce((s, r) => s + r.missing, 0);
   $('sumWeekExpected').textContent = money(expected); $('sumWeekReceived').textContent = money(received); $('sumLate').textContent = money(late);
   const wd = weekDate(), weekStart = new Date(wd), weekEnd = new Date(wd); weekStart.setUTCDate(wd.getUTCDate() - 1); weekEnd.setUTCDate(wd.getUTCDate() + 5);
@@ -1011,6 +1026,7 @@ function renderSummary() {
 }
 
 function goToView(id) {
+  if (isCollectionsRole() && !collectionViews.has(id)) id='semana';
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active')); $(id).classList.add('active');
   document.querySelectorAll('.navbtn').forEach(x => x.className = 'light navbtn');
   const b = [...document.querySelectorAll('.navbtn')].find(x => x.dataset.v === id); if (b) b.className = 'dark navbtn';
@@ -1018,18 +1034,34 @@ function goToView(id) {
 function applyTheme(t) {
   document.body.classList.toggle('dark', t === 'dark'); $('themeToggle').textContent = t === 'dark' ? '☀️ Modo claro' : '🌙 Modo oscuro'; localStorage.setItem('flotilla_theme', t);
 }
-function renderAll() { renderExpenseConfig(); renderWeek(); renderVehicles(); calcProjection(); renderSummary(); }
+function renderAll() {
+  renderWeek();
+  if (isCollectionsRole()) return;
+  renderExpenseConfig(); renderVehicles(); calcProjection(); renderSummary();
+}
 
 function authMsg(text, ok = false) {
   const el = $('loginMessage'); el.textContent = text || ''; el.style.color = ok ? '#93dfb2' : '#f0b7b7';
 }
 function unlockApp() {
-  document.body.classList.remove('auth-locked'); $('authGate').classList.add('hidden'); $('appShell').style.display = ''; renderAll();
+  document.body.classList.toggle('collections-only',isCollectionsRole());
+  const scope=$('scopeSelector')?.value || 'PERSONAL';
+  if (isCollectionsRole()) {
+    if (typeof applyScopeV4 === 'function') applyScopeV4(scope);
+    else goToView('semana');
+  }
+  document.body.classList.remove('auth-locked');
+  $('authGate').classList.add('hidden');
+  $('appShell').style.display = '';
+  renderAll();
 }
 function lockApp() {
   sessionStorage.removeItem(SESSION_KEY);
   sessionStorage.removeItem(SESSION_SNAPSHOT_KEY);
   stopGlobalFundingPoller();
+  if ($('collectionsAccessDialog')?.open) $('collectionsAccessDialog').close();
+  if ($('collectionsGeneratedKey')) $('collectionsGeneratedKey').value='';
+  for (const id of ['vehicleQuotaDialog','dannyQuotaDialog']) if ($(id)?.open) $(id).close();
   document.body.classList.add('auth-locked');
   $('authGate').classList.remove('hidden');
 }
@@ -1063,6 +1095,7 @@ async function validateExistingSession() {
   sessionStorage.removeItem(SESSION_KEY); return false;
 }
 function setTokenRequired(required, message) {
+  required = required && $('loginMode')?.value !== 'collections';
   $('tokenFields').style.display = required ? 'block' : 'none'; $('requestTokenButton').style.display = required ? 'block' : 'none';
   if (message) authMsg(message); if (required) $('loginToken').focus();
 }
@@ -1073,11 +1106,11 @@ async function requestSecurityToken() {
 }
 async function submitLogin() {
   if ($('loginButton').disabled) return;
-  const pin = $('loginPin').value.trim(), token = $('loginToken').value.trim();
-  if (!pin) { authMsg('Ingresá el PIN.'); return; }
+  const login = loginPayload();
+  if (!login) return;
   $('loginButton').disabled = true; authMsg('Validando…', true);
   try {
-    const r = await backend('login', { pin, token });
+    const r = await backend(login.action, login.payload);
     if (r.ok && r.sessionToken) {
       sessionStorage.setItem(SESSION_KEY, r.sessionToken); $('loginPin').value = ''; $('loginToken').value = '';
       await loadProductionData(); unlockApp(); return;
@@ -1089,6 +1122,23 @@ async function submitLogin() {
 }
 
 function bindAuthUI() {
+  const mode = $('loginMode');
+  if (mode && !mode.dataset.authBound) {
+    mode.dataset.authBound='1';
+    mode.addEventListener('change',()=>{
+      const collections=mode.value==='collections';
+      $('pinOnlyFields').hidden=collections;
+      $('collectionsLoginFields').hidden=!collections;
+      $('loginPin').value='';
+      $('loginToken').value='';
+      $('loginPassword').value='';
+      setTokenRequired(false);
+      authMsg('');
+    });
+    for (const id of ['loginUsername','loginPassword']) $(id).addEventListener('keydown',event=>{
+      if (event.key==='Enter') submitLogin();
+    });
+  }
   const logoutButton = $('logoutButton');
   if (logoutButton) logoutButton.onclick = closeFlotillaSession;
   const button = $('loginButton');

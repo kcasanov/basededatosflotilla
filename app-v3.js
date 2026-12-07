@@ -95,7 +95,7 @@ renderWeek = function () {
       <td><span class="statuspill ${s.paid ? 'ok' : s.partial ? 'partial' : 'pending'}">${label}</span></td>
       <td>${escapeHtmlV3(r.vehicle)}${r.merged ? ' <span class="statuspill pending">fecha especial</span>' : ''}</td>
       <td>${fmtShort(r.date)}</td><td>${money(r.amount)}</td><td>${money(r.received)}</td><td><b>${money(s.pending)}</b></td><td>${fmtShort(r.realDate)}</td>
-      <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${quotaEditButtonV5(r)}${r.received > 0 ? `<button class="light miniBtn" onclick="removeLastPaymentV3('${encodeURIComponent(r.key)}')">Deshacer último</button>` : ''}${isUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
+      <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${quotaEditButtonV5(r)}${undoLastPaymentButtonV5(r)}${!isCollectionsRole() && isUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
     </tr>`;
   }).join('') : '<tr><td colspan="8">No hay pagos programados para esta semana.</td></tr>';
 
@@ -278,7 +278,8 @@ async function savePaymentV3() {
   const realDate = isoDate(crTodayUTC());
   const fundingWeek = paymentDistributionForMovement(row.date, realDate);
   const fundingTuesday = fundingWeek.week ? parseDate(fundingWeek.week) : operationalTuesday();
-  const beforeCentral = paymentIsPersonal ? centralFundingSnapshot(fundingTuesday) : null;
+  const authorizePersonalFunding = paymentIsPersonal && !isCollectionsRole();
+  const beforeCentral = authorizePersonalFunding ? centralFundingSnapshot(fundingTuesday) : null;
   try {
     const after = st.received + amount;
     const payment = {
@@ -293,7 +294,7 @@ async function savePaymentV3() {
     if (res.recovered) {
       renderAll();
       window.refreshPlanInBackgroundV34?.();
-      void confirmManagedDistributionV5(payment.sessionToken, entity);
+      if (!isCollectionsRole()) void confirmManagedDistributionV5(payment.sessionToken, entity);
       return;
     }
     try {
@@ -304,7 +305,7 @@ async function savePaymentV3() {
       alert('El abono quedó guardado. Recargá para ver la cuota actualizada.');
       return;
     }
-    if (paymentIsPersonal) await offerCentralFunding(beforeCentral, fundingTuesday);
+    if (authorizePersonalFunding) await offerCentralFunding(beforeCentral, fundingTuesday);
   } catch (e) { alert(e.message || 'Error registrando el abono'); }
   finally { $('savePaymentButton').disabled = false; }
 }
@@ -347,6 +348,15 @@ function reportManagedPaymentSyncV5(result) {
   if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(result);
   if (!result.ok) alert(['Movimiento guardado en Flotilla.', result.message, result.detail].filter(Boolean).join('\n'));
 }
+function undoLastPaymentButtonV5(row) {
+  const last=paymentState[row.key]?.movements?.at(-1);
+  if (!(row.received>0)) return '';
+  if (isCollectionsRole() && (!last || (String(last.origin).toUpperCase()==='UBER' &&
+      !(backendCapabilities.reverseUberWeek && latestUberRunForMovementV5(last))))) return '';
+  const key=escapeHtmlV3(encodeURIComponent(row.key).replace(/'/g,'%27'));
+  return '<button class="light miniBtn" type="button" onclick="removeLastPaymentV3(\''+key+'\')">Deshacer último</button>';
+}
+
 async function removeLastPaymentV3(encodedKey) {
   const st=paymentState[decodeURIComponent(encodedKey)];
   const last = st?.movements?.at(-1);
@@ -363,18 +373,23 @@ async function loadPlanDashboardV3(force = false) {
   if (planDashboardLoadedV3 && !force) { renderUberV3(); return true; }
   const box = $('uberCards');
   if (box && $('uber')?.classList.contains('active')) box.innerHTML = '<div class="placeholder">Cargando cuentas…</div>';
-  planDashboardRequestV3 = backend('getPlanDashboard', { sessionToken: sessionStorage.getItem(SESSION_KEY) });
+  const sessionToken = sessionStorage.getItem(SESSION_KEY);
+  planDashboardRequestV3 = backend('getPlanDashboard', { sessionToken });
   try {
     const r = await planDashboardRequestV3;
+    if (sessionToken !== sessionStorage.getItem(SESSION_KEY)) return false;
     if (!r.ok) throw new Error(r.message || 'No se pudo cargar Plan de pagos');
     planDashboardV3 = Array.isArray(r.cards) ? r.cards : [];
     planDashboardLoadedV3 = true;
     planDashboardErrorV3 = '';
-    renderWeek(); renderSummary(); renderVehicles();
+    renderWeek();
+    if (!isCollectionsRole()) { renderSummary(); renderVehicles(); }
     if ($('uber')?.classList.contains('active')) renderUberV3();
     return true;
   } catch (e) {
-    planDashboardErrorV3 = 'No se pudieron actualizar los pagos pendientes. Abrí Uber / Plan de pagos y pulsá Actualizar para reintentar.';
+    planDashboardErrorV3 = isCollectionsRole()
+      ? 'No se pudieron actualizar los pagos pendientes. Recargá Flotilla para reintentar.'
+      : 'No se pudieron actualizar los pagos pendientes. Abrí Uber / Plan de pagos y pulsá Actualizar para reintentar.';
     if (box) box.innerHTML = `<div class="placeholder bad">${escapeHtmlV3(e.message || 'No se pudo cargar el backend V3.')}</div>`;
     renderWeek(); renderSummary();
     return false;
@@ -384,6 +399,7 @@ async function loadPlanDashboardV3(force = false) {
 }
 function dashboardCardV3(vehicleId) { return planDashboardV3.find(c => c.vehicleId === vehicleId) || null; }
 function renderUberV3() {
+  if (isCollectionsRole()) return;
   const box = $('uberCards'); if (!box) return;
   const vehicles = contractVehicles.filter(v => v.entity === 'PERSONAL' && !['FINALIZADO','CANCELADO'].includes(v.operationStatus || 'ACTIVO'));
   if (!vehicles.length) { box.innerHTML = '<div class="placeholder">No hay vehículos activos.</div>'; return; }
@@ -689,7 +705,7 @@ function jumpToWeekV3(date) {
   const base=operationalTuesday(), target=operationalTuesday(parseDate(date)); weekOffset=Math.round((target-base)/604800000); goToView('semana'); renderWeek(); renderVehicles();
 }
 function jumpToVehicleWeekV3(vehicleId) { weekOffset=0; goToView('semana'); renderWeek(); }
-function openUberFromWeekV3(vehicleId) { goToView('uber'); loadPlanDashboardV3().then(()=>setTimeout(()=>{const el=$('controlCard_'+safeIdV3(vehicleId));if(el)el.scrollIntoView({behavior:'smooth',block:'start'});},80)); }
+function openUberFromWeekV3(vehicleId) { if (isCollectionsRole()) return; goToView('uber'); loadPlanDashboardV3().then(()=>setTimeout(()=>{const el=$('controlCard_'+safeIdV3(vehicleId));if(el)el.scrollIntoView({behavior:'smooth',block:'start'});},80)); }
 
 function downloadUberReceiptV3(vehicleId) {
   const v = contractVehicles.find(vehicle => vehicle.id === vehicleId);
@@ -719,7 +735,75 @@ function renderConfigV3() {
     <td><button class="dark miniBtn" onclick="saveVehicleConfigV3('${v.id}')">Guardar</button></td>
   </tr>`).join('');
 }
-function openConfigV3(){renderConfigV3();$('configModal').classList.add('show');}
+async function manageCollectionsAccessV5(action) {
+  if (isCollectionsRole() || !backendCapabilities.manageCollectionsAccess) return;
+  const dialog=$('collectionsAccessDialog'), status=$('collectionsAccessStatus');
+  const rotate=$('rotateCollectionsAccess'), revoke=$('revokeCollectionsAccess');
+  const credential=$('collectionsCredential'), key=$('collectionsGeneratedKey');
+  if (dialog.dataset.busy==='true') return;
+  const active=dialog.dataset.active==='true';
+  if (action==='rotateCollectionsAccess' && active &&
+      !confirm('¿Generar otra clave para Tiffany? Su clave y sus sesiones actuales dejarán de funcionar.')) return;
+  if (action==='revokeCollectionsAccess' &&
+      !confirm('¿Revocar el acceso de Tiffany y cerrar sus sesiones?')) return;
+  if (!dialog.open) dialog.showModal();
+  const token=sessionStorage.getItem(SESSION_KEY);
+  dialog.dataset.busy='true';
+  rotate.disabled=true; revoke.disabled=true;
+  credential.hidden=true; key.value='';
+  status.textContent='Consultando acceso…';
+  let complete=false;
+  try {
+    const result=await backend(action,{sessionToken:token});
+    if (!dialog.open || token!==sessionStorage.getItem(SESSION_KEY)) return;
+    if (!result.ok) throw new Error(result.message||'No se pudo confirmar el acceso.');
+    dialog.dataset.active=String(result.active);
+    rotate.textContent=result.active?'Renovar clave':'Generar clave';
+    revoke.hidden=!result.active;
+    status.textContent=result.active?'Acceso de cobros activo.':'Acceso de cobros desactivado.';
+    if (result.password) {
+      key.value=result.password;
+      credential.hidden=false;
+      status.textContent='Copiá la clave antes de cerrar este cuadro.';
+    }
+    complete=true;
+  } catch (error) {
+    if (dialog.open && token===sessionStorage.getItem(SESSION_KEY)) status.textContent=error.message;
+  } finally {
+    dialog.dataset.busy='false';
+    rotate.disabled=!complete;
+    revoke.disabled=!complete;
+  }
+}
+
+function bindCollectionsAccessV5() {
+  const dialog=$('collectionsAccessDialog'), key=$('collectionsGeneratedKey');
+  $('collectionsAccessButton').onclick=()=>manageCollectionsAccessV5('getCollectionsAccess');
+  $('rotateCollectionsAccess').onclick=()=>manageCollectionsAccessV5('rotateCollectionsAccess');
+  $('revokeCollectionsAccess').onclick=()=>manageCollectionsAccessV5('revokeCollectionsAccess');
+  $('closeCollectionsAccess').onclick=()=>dialog.close();
+  $('copyCollectionsKey').onclick=async()=>{
+    if (!key.value) return;
+    try {
+      await navigator.clipboard.writeText(key.value);
+      $('collectionsAccessStatus').textContent='Clave copiada.';
+    } catch (_) {
+      key.select();
+      $('collectionsAccessStatus').textContent='La clave está seleccionada. Copiala con Ctrl+C.';
+    }
+  };
+  dialog.addEventListener('close',()=>{
+    key.value='';
+    $('collectionsCredential').hidden=true;
+  });
+}
+
+function openConfigV3(){
+  if (isCollectionsRole()) return;
+  renderConfigV3();
+  $('collectionsAccessButton').hidden=!backendCapabilities.manageCollectionsAccess;
+  $('configModal').classList.add('show');
+}
 function closeConfigV3(){$('configModal').classList.remove('show');}
 async function saveVehicleConfigV3(vehicleId){
   const row=document.querySelector(`[data-config-row="${CSS.escape(vehicleId)}"]`);if(!row)return;
@@ -729,11 +813,12 @@ async function saveVehicleConfigV3(vehicleId){
 }
 
 const goToViewV22=goToView;
-goToView=function(id){goToViewV22(id);window.goToView=goToView;if(id==='uber')loadPlanDashboardV3();};
+goToView=function(id){goToViewV22(id);window.goToView=goToView;if(id==='uber'&&!isCollectionsRole())loadPlanDashboardV3();};
 const renderAllV22=renderAll;
 renderAll=function(){renderAllV22();renderUberV3();renderMovementHistory();};
 const renderSummaryV22=renderSummary;
 renderSummary=function(){
+  if (isCollectionsRole()) return;
   renderSummaryV22();
   if(!planDashboardLoadedV3) {
     if(!getLateRows().length) $('sumLateRows').innerHTML='';
@@ -756,6 +841,7 @@ function initV3UI(){
   if($('cancelPaymentButton'))$('cancelPaymentButton').onclick=closePaymentV3;
   if($('paymentAmount'))$('paymentAmount').addEventListener('keydown',e=>{if(e.key==='Enter')savePaymentV3();});
   if($('configButton'))$('configButton').onclick=openConfigV3;
+  bindCollectionsAccessV5();
   if($('closeConfigButton'))$('closeConfigButton').onclick=closeConfigV3;
 }
 
@@ -899,41 +985,21 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
 
 /* V3.4 · Carga progresiva
    - Un solo bootstrap por actualización.
-   - F5 pinta el último snapshot de la pestaña de inmediato.
+   - F5 vuelve a validar la sesión antes de mostrar los datos.
    - La actualización fresca ocurre en segundo plano.
    - Uber / Plan de pagos se consulta en segundo plano y nunca bloquea la pantalla principal.
    - Un timeout ya no dispara tres esperas consecutivas.
 */
 (() => {
   const backendNetworkV34 = backend;
-  const SNAPSHOT_KEY_V34 = SESSION_SNAPSHOT_KEY;
   let bootstrapOverrideV34 = null;
   let backgroundRefreshRunningV34 = false;
   let latestCoreRequestV34 = 0;
   let planBackgroundRunningV34 = false;
   let planRefreshQueuedV34 = false;
 
-  function parseSnapshotV34() {
-    try {
-      const raw = sessionStorage.getItem(SNAPSHOT_KEY_V34);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      return parsed && parsed.data && parsed.data.ok ? parsed : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function saveSnapshotV34(data) {
-    if (!data || !data.ok) return;
-    try {
-      sessionStorage.setItem(SNAPSHOT_KEY_V34, JSON.stringify({ savedAt: Date.now(), data }));
-    } catch (_) {}
-  }
-
-  function clearSnapshotV34() {
-    try { sessionStorage.removeItem(SNAPSHOT_KEY_V34); } catch (_) {}
-  }
+  // Previous versions cached complete admin responses here. Roles are validated online before displaying any data.
+  sessionStorage.removeItem(SESSION_SNAPSHOT_KEY);
 
   // loadProductionDataV22 (capturado por app-v3.js) llama bootstrap internamente.
   // Le entregamos exactamente la respuesta que ya obtuvimos para evitar otra ida al backend.
@@ -1017,16 +1083,23 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
 
   // Sustituye la cadena anterior app.js -> app-v3.js -> getPlanDashboard.
   // Ahora hay una sola consulta core y nada externo bloquea la pantalla principal.
-  loadProductionData = async function(options = {}) {
+  loadProductionData = async function() {
     const sessionToken = sessionStorage.getItem(SESSION_KEY);
     if (!sessionToken) throw new Error('Sesión no disponible');
 
     const request = ++latestCoreRequestV34;
-    const r = options.snapshot || await backendNetworkV34('bootstrap', { sessionToken });
+    const r = await backendNetworkV34('bootstrap', { sessionToken });
+    if (sessionToken !== sessionStorage.getItem(SESSION_KEY)) throw new Error('La sesión cambió.');
+    if (r?.ok) {
+      const role = sessionToken.startsWith('tc_') ? 'collections' : 'admin';
+      if ((r.role || 'admin') !== role) {
+        lockApp();
+        throw new Error('El servidor no confirmó el perfil.');
+      }
+      sessionRole = role;
+    }
     if (request !== latestCoreRequestV34) return r;
-    if (!options.snapshot && r?.ok) saveSnapshotV34(r);
     await applyBootstrapV34(r);
-    if (!options.snapshot && backgroundRefreshRunningV34) freshnessV34('Datos actualizados ✓', 'ok');
     return r;
   };
   window.loadProductionData = loadProductionData;
@@ -1068,57 +1141,24 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
   }
 
   async function refreshCoreInBackgroundV34() {
-    if (backgroundRefreshRunningV34) return;
-    const sessionToken = sessionStorage.getItem(SESSION_KEY);
-    if (!sessionToken) return;
+    if (backgroundRefreshRunningV34 || !sessionStorage.getItem(SESSION_KEY)) return;
     backgroundRefreshRunningV34 = true;
-    const request = ++latestCoreRequestV34;
     freshnessV34('Actualizando datos…');
     try {
-      const r = await backendNetworkV34('bootstrap', { sessionToken });
-      if (request !== latestCoreRequestV34) return;
-      if (!r || !r.ok) {
-        if (r && r.authRequired) {
-          clearSnapshotV34();
-          sessionStorage.removeItem(SESSION_KEY);
-          lockApp();
-          authMsg('La sesión terminó. Ingresá el PIN nuevamente.');
-          return;
-        }
-        throw new Error((r && r.message) || 'No se pudo actualizar');
-      }
-      saveSnapshotV34(r);
-      await applyBootstrapV34(r);
+      await loadProductionData();
       renderAll();
       freshnessV34('Datos actualizados ✓', 'ok');
       void refreshPlanInBackgroundV34();
     } catch (_) {
-      if (request === latestCoreRequestV34) freshnessV34('Mostrando último dato guardado · actualización pendiente', 'error');
+      if (sessionStorage.getItem(SESSION_KEY)) freshnessV34('Actualización pendiente', 'error');
     } finally {
       backgroundRefreshRunningV34 = false;
     }
   }
 
-  // En F5, si esta misma pestaña ya estaba autenticada, pinta el snapshot primero.
-  // La red deja de bloquear la experiencia.
   validateExistingSession = async function() {
     const token = sessionStorage.getItem(SESSION_KEY);
     if (!token) return false;
-
-    const snapshot = parseSnapshotV34();
-    if (snapshot) {
-      try {
-        await loadProductionData({ snapshot: snapshot.data });
-        unlockApp();
-        const ageSec = Math.max(0, Math.round((Date.now() - Number(snapshot.savedAt || Date.now())) / 1000));
-        freshnessV34(ageSec < 5 ? 'Datos listos · actualizando…' : `Datos cargados · hace ${ageSec}s`);
-        setTimeout(refreshCoreInBackgroundV34, 40);
-        void refreshPlanInBackgroundV34();
-        return true;
-      } catch (_) {
-        clearSnapshotV34();
-      }
-    }
 
     if (typeof showGlobalLoaderV33 === 'function') showGlobalLoaderV33('Cargando datos…');
     try {
@@ -1130,8 +1170,8 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
       return !!r;
     } catch (err) {
       if (err && err.authRequired) {
-        clearSnapshotV34();
-        sessionStorage.removeItem(SESSION_KEY);
+        lockApp();
+        authMsg('La sesión terminó. Ingresá nuevamente.');
         return false;
       }
       authMsg('La sesión se conserva, pero el backend no respondió. Refrescá para reintentar.', false);
@@ -1143,31 +1183,34 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
 
   submitLogin = async function() {
     if ($('loginButton').disabled) return;
-    const pin = $('loginPin').value.trim();
-    const token = $('loginToken').value.trim();
-    if (!pin) return authMsg('Ingresá el PIN.');
+    const login=loginPayload();
+    if (!login) return;
 
     $('loginButton').disabled = true;
     authMsg('Validando…', true);
     if (typeof showGlobalLoaderV33 === 'function') showGlobalLoaderV33('Validando acceso…');
     let authenticated = false;
     try {
-      const r = await backendNetworkV34('login', { pin, token });
+      const r = await backendNetworkV34(login.action,login.payload);
       if (!(r && r.ok && r.sessionToken)) {
         if (r && r.tokenRequired) {
           setTokenRequired(true, r.message || 'Se requiere PIN + token.');
           if (r.tokenSent) authMsg('PIN incorrecto dos veces. Te envié un token al correo autorizado.');
-        } else authMsg((r && r.message) || 'PIN incorrecto.');
+        } else authMsg((r && r.message) || 'El servidor no autorizó el acceso.');
         return;
       }
 
       authenticated = true;
       sessionStorage.setItem(SESSION_KEY, r.sessionToken);
-      clearSnapshotV34();
       $('loginPin').value = '';
       $('loginToken').value = '';
-      authMsg('PIN correcto. Cargando datos…', true);
-      if (typeof updateGlobalLoaderV33 === 'function') updateGlobalLoaderV33('PIN correcto. Cargando datos…');
+      $('loginPassword').value = '';
+      if (sessionRole) {
+        location.reload();
+        return;
+      }
+      authMsg('Acceso correcto. Cargando datos…', true);
+      if (typeof updateGlobalLoaderV33 === 'function') updateGlobalLoaderV33('Acceso correcto. Cargando datos…');
 
       // Una sola oportunidad bloqueante. Si la red falla, no esperamos otro minuto.
       await loadProductionData();
@@ -1176,9 +1219,9 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
       void refreshPlanInBackgroundV34();
     } catch (err) {
       if (authenticated || sessionStorage.getItem(SESSION_KEY)) {
-        authMsg('PIN correcto y sesión abierta. El backend tardó demasiado; refrescá para reintentar sin volver a ingresar el PIN.', false);
+        authMsg('La sesión se abrió, pero no se pudieron cargar los datos. Recargá para reintentar.', false);
       } else {
-        authMsg('No se pudo contactar el backend para validar el PIN.', false);
+        authMsg('No se pudo contactar el servidor para validar el acceso.', false);
       }
     } finally {
       $('loginButton').disabled = false;
@@ -1211,6 +1254,7 @@ function movementActionsV5(movement, showUber) {
   if (!isManual && !showUber) return '';
   const id = escapeHtmlV3(movement.pagoId);
   const canReverseUber = backendCapabilities.reverseUberWeek && latestUberRunForMovementV5(movement);
+  if (isCollectionsRole() && !isManual && !canReverseUber) return '';
   const label = isManual ? 'Reversar' : canReverseUber ? 'Reversar liquidación Uber' : 'Corregir desde Uber';
   return '<button type="button" class="light miniBtn" data-payment-id="'+id+'">'+label+'</button>';
 }
@@ -1315,6 +1359,8 @@ async function reverseMovement(id) {
       }
     } else if (isUber && !r.globalDistribution) {
       alert('Liquidación de Uber reversada. Se actualizaron la cuota y el historial.');
+    } else if (isCollectionsRole()) {
+      alert('Abono reversado. Se actualizaron la cuota y el historial.');
     }
   } catch (error) {
     alert(error.message==='HTTP_401'

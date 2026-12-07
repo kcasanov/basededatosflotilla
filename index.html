@@ -106,6 +106,9 @@ body.dark #sumWeekRows:empty::after{
 .auth-locked #appShell{display:none}
 .authGate{position:fixed;inset:0;z-index:9999;background:#000;display:flex;align-items:center;justify-content:center;padding:22px}
 .authGate.hidden{display:none}
+body.collections-only [data-admin-only]{display:none!important}
+.authCard select{width:100%;background:#171717;color:#fff;border:1px solid #333}
+#collectionsGeneratedKey{width:100%;box-sizing:border-box}
 .authCard{width:min(420px,100%);background:#0f0f10;border:1px solid #2c2c2c;border-radius:22px;padding:30px;box-shadow:0 30px 90px rgba(0,0,0,.6);color:#fff}
 .authMark{width:52px;height:52px;border-radius:15px;display:grid;place-items:center;background:#d7b928;color:#161200;font-weight:950;font-size:20px;margin-bottom:18px}
 .authCard h1{font-size:27px;margin:0 0 5px;color:#fff}
@@ -144,6 +147,17 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
     <h1>Base de Datos Flotilla</h1>
     <p class="authSub">Acceso privado</p>
 
+    <label for="loginMode">Tipo de acceso</label>
+    <select id="loginMode">
+      <option value="admin">Administración</option>
+      <option value="collections">Cobros</option>
+    </select>
+    <div id="collectionsLoginFields" hidden>
+      <label for="loginUsername">Usuario</label>
+      <input id="loginUsername" type="text" autocomplete="username" autocapitalize="none" maxlength="40">
+      <label for="loginPassword">Clave</label>
+      <input id="loginPassword" type="password" autocomplete="current-password" maxlength="100">
+    </div>
     <div id="pinOnlyFields">
       <label>PIN</label>
       <input id="loginPin" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="Ingresá tu PIN">
@@ -164,17 +178,17 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 <header><div class="wrap" style="padding-bottom:0"><div class="headerFlex">
 <div><h1 style="margin:0">Base de Datos Flotilla</h1><div id="appSubtitle" style="opacity:.75">Administración personal · V4</div></div>
 <div class="scopeSwitcher"><label for="scopeSelector">Vista</label><select id="scopeSelector"><option value="PERSONAL">Carros personales</option><option value="NEGOCIO">Negocio</option><option value="CATA">Carros de Cata</option></select></div>
-<div class="headerActions"><button id="configButton" class="configButton" type="button">⚙️ Configuración</button><button id="themeToggle" class="themeToggle">🌙 Modo oscuro</button><button id="logoutButton" class="configButton" type="button">Cerrar sesión</button></div>
+<div class="headerActions"><button id="configButton" data-admin-only class="configButton" type="button">⚙️ Configuración</button><button id="themeToggle" class="themeToggle">🌙 Modo oscuro</button><button id="logoutButton" class="configButton" type="button">Cerrar sesión</button></div>
 </div></div></header>
 <div class="nav">
-<button class="dark navbtn" data-v="resumen">Resumen</button><button class="light navbtn" data-v="semana">Semana actual</button><button class="light navbtn" data-v="uber">Uber / Plan de pagos</button>
-<button class="light navbtn" data-v="historial">Historial</button><button class="light navbtn" data-v="vehiculos">Vehículos</button><button class="light navbtn" data-v="nuevo">Nuevo vehículo</button>
-<button class="light navbtn" data-v="gastos">Gastos y prioridades</button><button class="light navbtn" data-v="proyecciones">Proyecciones</button>
+<button class="dark navbtn" data-v="resumen" data-admin-only>Resumen</button><button class="light navbtn" data-v="semana">Semana actual</button><button class="light navbtn" data-v="uber" data-admin-only>Uber / Plan de pagos</button>
+<button class="light navbtn" data-v="historial">Historial</button><button class="light navbtn" data-v="vehiculos" data-admin-only>Vehículos</button><button class="light navbtn" data-v="nuevo" data-admin-only>Nuevo vehículo</button>
+<button class="light navbtn" data-v="gastos" data-admin-only>Gastos y prioridades</button><button class="light navbtn" data-v="proyecciones" data-admin-only>Proyecciones</button>
 </div>
 <div class="wrap">
 
-<section id="historial" class="view"><div class="card"><h2>Historial de movimientos</h2><div class="table"><table class="historyTable"><thead><tr><th>Vehículo</th><th>Fecha de actualización</th><th>Fecha de cuota pagada</th><th>Monto pagado</th><th>Acción</th></tr></thead><tbody id="movementHistory"></tbody></table></div><button id="moreMovements" class="light" style="margin-top:12px">Cargar 10 más</button></div></section>
-<section id="resumen" class="view active">
+<section id="historial" class="view"><div class="card"><h2>Historial de abonos</h2><div class="table"><table class="historyTable"><thead><tr><th>Vehículo</th><th>Fecha de actualización</th><th>Fecha de cuota pagada</th><th>Monto pagado</th><th>Acción</th></tr></thead><tbody id="movementHistory"></tbody></table></div><button id="moreMovements" class="light" style="margin-top:12px">Cargar 10 más</button></div></section>
+<section id="resumen" data-admin-only class="view active">
 <div class="weekKpis">
 <div class="metric">Esperado esta semana<b id="sumWeekExpected">₡0</b></div>
 <div class="metric">Recibido esta semana<b id="sumWeekReceived">₡0</b></div>
@@ -227,7 +241,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   </div>
 </div>
 
-<div class="card">
+<div data-admin-only class="card">
   <div class="sectionHead">
     <div><h2>Distribución de gastos</h2><div class="status">Solo se distribuye dinero realmente recibido.</div></div>
     <button class="dark" id="autoAllocate">Recalcular distribución</button>
@@ -247,7 +261,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   </div>
 </div>
 
-<div class="modal" id="latePaymentModal">
+<div class="modal" id="latePaymentModal" data-admin-only>
  <div class="modalCard">
   <h2>Pago atrasado recibido</h2>
   <div id="latePaymentInfo" class="note"></div>
@@ -280,7 +294,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </div>
 </section>
 
-<section id="uber" class="view">
+<section id="uber" data-admin-only class="view">
   <div class="card">
     <div class="sectionHead"><div><h2>Uber / Plan de pagos</h2><div class="status">Centro de control semanal. Los pagos se sincronizan con Semana actual y el plan visible a clientes.</div></div><button class="light" onclick="loadPlanDashboardV3(true)">Actualizar</button></div>
     <div class="note">Uber muestra el cuadro del plan y permite cargar el screenshot semanal. Uso personal permanece compacto para evitar ruido.</div>
@@ -288,7 +302,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   <div id="uberCards"><div class="placeholder">Abrí esta pestaña para cargar las cuentas.</div></div>
 </section>
 
-<section id="vehiculos" class="view">
+<section id="vehiculos" data-admin-only class="view">
 <div class="card">
   <div class="sectionHead">
     <div>
@@ -321,7 +335,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   </div>
 </div>
 </section>
-<section id="nuevo" class="view">
+<section id="nuevo" data-admin-only class="view">
 <div class="cols">
 <div class="card"><h2>1. Cotizador personal</h2>
 <div class="grid">
@@ -365,7 +379,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </section>
 
 
-<section id="gastos" class="view">
+<section id="gastos" data-admin-only class="view">
 <div class="card">
   <div class="sectionHead">
     <div><h2>Gastos y prioridades</h2><div class="status">Configuración inicial editable. El orden dentro de una misma prioridad define qué se cubre primero.</div></div>
@@ -383,7 +397,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </div>
 </section>
 
-<section id="proyecciones" class="view">
+<section id="proyecciones" data-admin-only class="view">
 <div class="card">
   <div class="sectionHead">
     <div>
@@ -436,7 +450,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </div>
 
 
-<div class="modal" id="globalFundingModal" aria-live="polite">
+<div class="modal" id="globalFundingModal" data-admin-only aria-live="polite">
   <div class="modalCard globalFundingModalCard">
     <h3 id="globalFundingModalTitle">Aporte pendiente</h3>
     <p id="globalFundingModalText"></p>
@@ -447,14 +461,31 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   </div>
 </div>
 
-<div class="modal" id="configModal">
+<div class="modal" id="configModal" data-admin-only>
   <div class="modalCard wideModal">
     <div class="sectionHead"><div><h2>⚙️ Configuración</h2><div class="status">Datos operativos que normalmente solo se configuran una vez.</div></div><button id="closeConfigButton" class="light">Cerrar</button></div>
     <div class="table" style="margin-top:14px"><table class="configTable"><thead><tr><th>Vehículo</th><th>Placa</th><th>Chofer</th><th>Tipo</th><th>Entidad</th><th>Tab Plan pagos</th><th>Estado</th><th>Sincronizar plan</th><th>Acción</th></tr></thead><tbody id="configVehiclesBody"></tbody></table></div>
+    <div class="actions"><button id="collectionsAccessButton" class="light" type="button" hidden>Acceso de Tiffany</button></div>
     <div class="note">Al finalizar o cancelar un contrato, no se elimina el historial: solo deja de aparecer en la operación diaria.</div>
   </div>
 </div>
 
+
+<dialog id="collectionsAccessDialog" data-admin-only class="modalCard" style="border:0;max-width:480px" aria-labelledby="collectionsAccessTitle">
+  <h3 id="collectionsAccessTitle">Acceso de Tiffany</h3>
+  <p>Usuario <strong>tiffany</strong></p>
+  <p id="collectionsAccessStatus" class="status" role="status"></p>
+  <div id="collectionsCredential" hidden>
+    <label for="collectionsGeneratedKey">Clave nueva</label>
+    <input id="collectionsGeneratedKey" type="text" readonly autocomplete="off">
+    <button id="copyCollectionsKey" type="button" class="light">Copiar clave</button>
+  </div>
+  <div class="actions">
+    <button id="rotateCollectionsAccess" class="dark" type="button" disabled>Generar clave</button>
+    <button id="revokeCollectionsAccess" class="light" type="button" hidden>Revocar acceso</button>
+    <button id="closeCollectionsAccess" class="light" type="button">Cerrar</button>
+  </div>
+</dialog>
 
 <dialog id="vehicleQuotaDialog" class="modalCard" style="border:0;max-width:480px" aria-labelledby="vehicleQuotaTitle">
   <form id="vehicleQuotaForm">
@@ -498,8 +529,8 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-<script src="./app.js?v=12"></script>
-<script src="./app-v3.js?v=19"></script>
+<script src="./app.js?v=13"></script>
+<script src="./app-v3.js?v=20"></script>
 <script src="./expenses.js?v=7"></script>
-<script src="./business.js?v=8"></script>
+<script src="./business.js?v=9"></script>
 </div></body></html>
