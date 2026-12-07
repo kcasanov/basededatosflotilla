@@ -343,7 +343,7 @@ function applyScopeV4(scope) {
     if ($('bizGlobalStatus')) $('bizGlobalStatus').textContent = '';
     if ($('bizGlobalSync')) $('bizGlobalSync').hidden = true;
   }
-  localStorage.setItem('flotilla_scope',scope);
+  flotillaPreferences().setItem('flotilla_scope',scope);
   if($('scopeSelector'))$('scopeSelector').value=scope;
   if($('appSubtitle'))$('appSubtitle').textContent=isCollectionsRole()?'Cobros · Tiffany':scope==='CATA'?'Administración Cata · V5':scope==='NEGOCIO'?'Administración negocio · V5':'Administración personal · V5';
   if(nav)nav.style.display=managed?'none':'flex';
@@ -377,7 +377,7 @@ function installBusinessUIV4() {
   // Se monta a nivel de app para abrirlo desde Sociedad y Cata sin cambiar de vista.
   const sharedPaymentModal=$('paymentModal');
   if(sharedPaymentModal && sharedPaymentModal.parentElement!==$('appShell'))$('appShell').appendChild(sharedPaymentModal);
-  const selector=$('scopeSelector');if(selector){selector.value=localStorage.getItem('flotilla_scope')||'PERSONAL';selector.onchange=function(){applyScopeV4(selector.value);};}
+  const selector=$('scopeSelector');if(selector){selector.value=flotillaPreferences().getItem('flotilla_scope')||'PERSONAL';selector.onchange=function(){applyScopeV4(selector.value);};}
   applyScopeV4(selector?selector.value:'PERSONAL');
 }
 const renderAllBeforeBusinessV4=renderAll;

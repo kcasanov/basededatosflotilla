@@ -19,6 +19,8 @@ const SESSION_SNAPSHOT_KEY = 'flotilla_bootstrap_snapshot_v34';
 let sessionRole = '';
 const collectionViews = new Set(['semana','historial']);
 function isCollectionsRole() { return sessionRole === 'collections'; }
+function isCollectionsPortal() { return document.body.dataset.collectionsPortal === 'true'; }
+function flotillaPreferences() { return isCollectionsPortal() ? sessionStorage : localStorage; }
 function loginPayload() {
   if ($('loginMode')?.value === 'collections') {
     const username = $('loginUsername').value.trim(), password = $('loginPassword').value.trim();
@@ -166,30 +168,51 @@ function effectivePaymentState(ev) {
   return pending ? st : {...st, status: 'APLICADO', historicalApplied: true};
 }
 function getDeviceId() {
-  let id = localStorage.getItem(DEVICE_KEY);
+  const storage=flotillaPreferences();
+  let id = storage.getItem(DEVICE_KEY);
   if (!id) {
     id = crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
-    localStorage.setItem(DEVICE_KEY, id);
+    storage.setItem(DEVICE_KEY, id);
   }
   return id;
 }
 async function backend(action, payload = {}) {
   if(action==='syncCentral')return {ok:true,disabled:true};
   if(action==='syncGlobalAccount' && (typeof backendCapabilities === 'undefined' || !backendCapabilities.globalAccountSyncReady))return {ok:true,disabled:true};
-  const res = await fetch(BACKEND_URL, {
-    method: 'POST',
-    signal: AbortSignal.timeout(45000),
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action, deviceId: getDeviceId(), ...payload })
-  });
-  if (!res.ok) throw new Error('HTTP_' + res.status);
-  const result = await res.json();
+  const body={action,deviceId:getDeviceId(),...payload};
+  const result=isCollectionsPortal() ? await requestCollectionsPortal(body) : await requestFlotilla(body);
   if (result.authRequired && payload.sessionToken &&
       payload.sessionToken === sessionStorage.getItem(SESSION_KEY)) {
     lockApp();
     authMsg('La sesión terminó. Ingresá nuevamente.');
   }
   return result;
+}
+
+async function requestFlotilla(body) {
+  const res=await fetch(BACKEND_URL,{
+    method:'POST',
+    signal:AbortSignal.timeout(45000),
+    headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body:JSON.stringify(body)
+  });
+  if (!res.ok) throw new Error('HTTP_'+res.status);
+  return res.json();
+}
+
+function requestCollectionsPortal(body) {
+  return new Promise((resolve,reject)=>{
+    const api=window.google?.script?.run;
+    if (!api) { reject(new Error('El portal de cobros no está disponible.')); return; }
+    const timeout=setTimeout(()=>reject(new DOMException('Se agotó el tiempo de respuesta.','TimeoutError')),45000);
+    api.withSuccessHandler(json=>{
+      clearTimeout(timeout);
+      try { resolve(JSON.parse(json)); } catch (error) { reject(error); }
+    }).withFailureHandler(()=>{
+      clearTimeout(timeout);
+      reject(new TypeError('No se pudo contactar el portal de cobros.'));
+    }).collectionsPortalRequest(body);
+  });
 }
 
 function mapPriority(v) {
@@ -1032,7 +1055,7 @@ function goToView(id) {
   const b = [...document.querySelectorAll('.navbtn')].find(x => x.dataset.v === id); if (b) b.className = 'dark navbtn';
 }
 function applyTheme(t) {
-  document.body.classList.toggle('dark', t === 'dark'); $('themeToggle').textContent = t === 'dark' ? '☀️ Modo claro' : '🌙 Modo oscuro'; localStorage.setItem('flotilla_theme', t);
+  document.body.classList.toggle('dark', t === 'dark'); $('themeToggle').textContent = t === 'dark' ? '☀️ Modo claro' : '🌙 Modo oscuro'; flotillaPreferences().setItem('flotilla_theme', t);
 }
 function renderAll() {
   renderWeek();
@@ -1182,7 +1205,7 @@ function init() {
 
   ['projectionRange','projectionStart','projectionEnd','extraCars','extraCarWeekly'].forEach(id => $(id).addEventListener('change', () => { calcProjection(); renderSummary(); }));
   $('themeToggle').onclick = () => applyTheme(document.body.classList.contains('dark') ? 'light' : 'dark');
-  applyTheme(localStorage.getItem('flotilla_theme') || 'light');
+  applyTheme(flotillaPreferences().getItem('flotilla_theme') || 'light');
 
   $('firma').value = isoDate(crTodayUTC()); recalcQuote();
   validateExistingSession();
