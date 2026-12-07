@@ -3,6 +3,13 @@ const PLAN_PAGOS_FALLBACK_ID = '1OA-K2pNfP5GEhRDKhm4H4LBZBpNhWhbj0DnTMngjWq4';
 const MAX_FAILS_BEFORE_TOKEN = 2;
 const TOKEN_TTL_MIN = 10;
 const SESSION_PREFIX = 'session_';
+const COLLECTION_SESSION_PREFIX_ = 'collection_session_';
+const COLLECTION_TOKEN_PREFIX_ = 'tc_';
+const COLLECTION_KEY_PROPERTY_ = 'FLOTILLA_TIFFANY_KEY_HASH';
+const COLLECTION_USERNAME_ = 'tiffany';
+const COLLECTION_ACTIONS_ = new Set([
+  'bootstrap','getPlanDashboard','getQuotaEdit','markPayment','unmarkPayment','reverseUberWeek','editVehicleQuota'
+]);
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const TZ = 'America/Costa_Rica';
 const DANNY_VEHICLE_ID_ = 's1';
@@ -28,6 +35,10 @@ function doPost(e) {
     let result;
     switch (action) {
       case 'login': result = login_(body); break;
+      case 'loginCollections': result = loginCollections_(body); break;
+      case 'getCollectionsAccess': result = protected_(body, getCollectionsAccess_); break;
+      case 'rotateCollectionsAccess': result = protected_(body, rotateCollectionsAccess_); break;
+      case 'revokeCollectionsAccess': result = protected_(body, revokeCollectionsAccess_); break;
       case 'requestToken': result = requestToken_(body); break;
       case 'validateSession': result = validateSession_(body); break;
       case 'logout': result = logout_(body); break;
@@ -138,7 +149,7 @@ function login_(body) {
   } finally { lock.releaseLock(); }
   cache_().remove(failKey); cache_().remove(tokenModeKey);
   log_('AUTH',device,'LOGIN_OK','Sesión iniciada');
-  return {ok:true,sessionToken:session};
+  return {ok:true,sessionToken:session,role:'admin'};
 }
 function requestToken_(body) {
   const device=safeDevice_(body.deviceId), email=props_().getProperty('AUTH_EMAIL');
@@ -158,6 +169,61 @@ function issueToken_(device,email){
     return true;
   }catch(e){log_('AUTH',device,'TOKEN_SEND_ERROR',String(e));return false;}
 }
+function secureEqual_(a,b) {
+  if (!a || !b || a.length!==b.length) return false;
+  let difference=0;
+  for (let i=0;i<a.length;i++) difference |= a.charCodeAt(i)^b.charCodeAt(i);
+  return difference===0;
+}
+
+function loginCollections_(body) {
+  const username=String(body.username||'').trim().toLowerCase();
+  const credential=String(body.password||'').trim();
+  const denied={ok:false,message:'Usuario o clave incorrectos.'};
+  if (username!==COLLECTION_USERNAME_ || !/^[0-9a-f-]{68}$/i.test(credential)) return denied;
+  const properties=props_(), actual=hash_(credential), device=safeDevice_(body.deviceId);
+  const lock=LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Intentá ingresar nuevamente.'};
+  try {
+    if (!secureEqual_(actual,properties.getProperty(COLLECTION_KEY_PROPERTY_))) return denied;
+    const session=COLLECTION_TOKEN_PREFIX_+randomSession_(), now=Date.now();
+    sessionProperties_(properties).filter(item=>!sessionIsCurrent_(item.data,now))
+      .forEach(item=>properties.deleteProperty(item.key));
+    properties.setProperty(sessionKey_(session),JSON.stringify({device,createdAt:now,keyHash:actual}));
+    return {ok:true,sessionToken:session,role:'collections'};
+  } finally { lock.releaseLock(); }
+}
+
+function getCollectionsAccess_() {
+  return {ok:true,username:COLLECTION_USERNAME_,active:!!props_().getProperty(COLLECTION_KEY_PROPERTY_)};
+}
+
+function rotateCollectionsAccess_(body, device) {
+  const properties=props_();
+  const password=randomSession_();
+  properties.setProperty(COLLECTION_KEY_PROPERTY_,hash_(password));
+  revokeCollectionSessions_(properties);
+  log_('AUTH','Tiffany','COLLECTION_KEY_ROTATED','Acceso de cobros habilitado',device);
+  return {ok:true,username:COLLECTION_USERNAME_,password,active:true};
+}
+
+function revokeCollectionsAccess_(body, device) {
+  const properties=props_();
+  properties.deleteProperty(COLLECTION_KEY_PROPERTY_);
+  revokeCollectionSessions_(properties);
+  log_('AUTH','Tiffany','COLLECTION_ACCESS_REVOKED','Acceso de cobros deshabilitado',device);
+  return {ok:true,username:COLLECTION_USERNAME_,active:false};
+}
+
+function revokeCollectionSessions_(properties) {
+  sessionProperties_(properties).filter(item=>item.key.startsWith(COLLECTION_SESSION_PREFIX_))
+    .forEach(item=>properties.deleteProperty(item.key));
+}
+
+function sessionKey_(token) {
+  return (token.startsWith(COLLECTION_TOKEN_PREFIX_) ? COLLECTION_SESSION_PREFIX_ : SESSION_PREFIX)+hash_(token);
+}
+
 function readSession_(raw) {
   try {
     const data = JSON.parse(raw);
@@ -167,7 +233,7 @@ function readSession_(raw) {
 
 function sessionProperties_(properties) {
   return Object.entries(properties.getProperties())
-    .filter(([key]) => /^session_[0-9a-f]{64}$/.test(key))
+    .filter(([key]) => /^(?:collection_)?session_[0-9a-f]{64}$/.test(key))
     .map(([key,raw]) => ({key, data:readSession_(raw)}));
 }
 
@@ -179,7 +245,7 @@ function sessionIsCurrent_(data, now) {
 function validateSession_(body) {
   const token = String(body.sessionToken || '');
   if (!token) return {ok:false};
-  const key = SESSION_PREFIX + hash_(token);
+  const key = sessionKey_(token);
   const p = props_();
   const raw = p.getProperty(key);
   if (!raw) return {ok:false};
@@ -188,14 +254,19 @@ function validateSession_(body) {
     p.deleteProperty(key);
     return {ok:false};
   }
-  return {ok:data.device === safeDevice_(body.deviceId)};
+  if (data.device!==safeDevice_(body.deviceId)) return {ok:false};
+  if (key.startsWith(COLLECTION_SESSION_PREFIX_)) {
+    if (!secureEqual_(data.keyHash,p.getProperty(COLLECTION_KEY_PROPERTY_))) return {ok:false};
+    return {ok:true,role:'collections'};
+  }
+  return {ok:true,role:'admin'};
 }
 
 function logout_(body) {
   const token = String(body.sessionToken || '');
   if (token) {
     const p = props_();
-    const key = SESSION_PREFIX + hash_(token);
+    const key = sessionKey_(token);
     const data = readSession_(p.getProperty(key));
     if (data && data.device === safeDevice_(body.deviceId)) p.deleteProperty(key);
   }
@@ -217,25 +288,88 @@ function reducirSesionesFlotillaACinco() {
   } finally { lock.releaseLock(); }
 }
 
-function protected_(body,handler){
-  const device = safeDevice_(body.deviceId);
-  if (!validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá el PIN nuevamente.'};
-  if (['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota','updateAccount','createAccount','deleteAccount','syncManagedGlobal'].includes(String(body.action))) {
-    const lock=LockService.getScriptLock();
-    if(!lock.tryLock(10000))return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
-    try{return handler(body,device);}finally{lock.releaseLock();}
-  }
-  return handler(body,device);
+function protected_(body, handler) {
+  const action=String(body.action||''), session=validateSession_(body);
+  if (!session.ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá nuevamente.'};
+  const collections=session.role==='collections';
+  if (collections && !COLLECTION_ACTIONS_.has(action)) return {ok:false,forbidden:true,message:'Acción reservada para administración.'};
+  const actor=collections ? 'Tiffany' : safeDevice_(body.deviceId);
+  const invoke=()=>{
+    try {
+      const result=handler(body,actor,session);
+      return collections ? collectionResponse_(action,result) : result;
+    } catch (error) {
+      if (!collections) throw error;
+      console.error(error);
+      return {ok:false,message:'No se pudo completar el movimiento. Recargá los datos antes de reintentar.'};
+    }
+  };
+  const mutations=['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota',
+    'updateAccount','createAccount','deleteAccount','syncManagedGlobal','rotateCollectionsAccess','revokeCollectionsAccess'];
+  if (!mutations.includes(action)) return invoke();
+  const lock=LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
+  try {
+    if (collections && !validateSession_(body).ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá nuevamente.'};
+    return invoke();
+  } finally { lock.releaseLock(); }
 }
 
-function bootstrap_(){
-  const ss=SpreadsheetApp.openById(mainSpreadsheetId_());
+function selectFields_(row, fields) {
+  return Object.fromEntries(fields.filter(field=>Object.prototype.hasOwnProperty.call(row,field)).map(field=>[field,row[field]]));
+}
+
+function collectionReversal_(row) {
+  return selectFields_(row,['key','pagoId','amount','date','origin','createdAt','reversed','uberSemanaId','entity','quotaAdjustment']);
+}
+
+function collectionResponse_(action,result) {
+  if (['bootstrap','getPlanDashboard','getQuotaEdit'].includes(action)) return result;
+  const publicResult=selectFields_(result,['ok','message','notFound','alreadyReversed','pagoId','amountApplied','totalReceived','pending',
+    'status','uberSemanaId','amount','deferred','dueDate','tailCount','lastDueDate','uberReleased']);
+  if (Array.isArray(result.reversals)) publicResult.reversals=result.reversals.map(collectionReversal_);
+  return publicResult;
+}
+
+function bootstrap_(body, actor, session) {
+  const ss=SpreadsheetApp.openById(mainSpreadsheetId_()), collections=session?.role==='collections';
   let dannyPlan = null;
   try { dannyPlan = dannyPlanRows_().rows; } catch (error) { console.warn('Plan Danny: '+error.message); }
-  return{ok:true,dannyPlan,quotaAdjustments:readQuotaAdjustments_(ss),capabilities:{editVehicleQuota:true,adjustDannyUberQuota:true,safeUber:true,reverseUberWeek:true,editDannyQuota:!!dannyPlan?.length,specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:globalSyncReady_()},vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),accounts:sheetObjects_(ss.getSheetByName('Cuentas')),payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
+  const data={ok:true,role:collections?'collections':'admin',
+    capabilities:{editVehicleQuota:true,adjustDannyUberQuota:true,safeUber:!collections,reverseUberWeek:true,editDannyQuota:!collections&&!!dannyPlan?.length,
+      specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:!collections&&globalSyncReady_(),manageCollectionsAccess:!collections},
+    dannyPlan,quotaAdjustments:readQuotaAdjustments_(ss),vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),
+    accounts:collections?[]:sheetObjects_(ss.getSheetByName('Cuentas')),
+    payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),
+    reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
+  if (!collections) return data;
+  const fields={
+    vehicles:['VehicleID','Nombre','Marca','Modelo','CuotaSemanal','FechaInicio','FechaFin','Estado','Frecuencia','CreatedAt','Entidad','TipoCobro','OperacionEstado','PlanIntegracionActiva'],
+    plans:['PlanID','VehicleID','Semana','FechaProgramada','CuotaTotal','EstadoPlan'],
+    payments:['PagoID','PlanID','VehicleID','FechaProgramada','FechaReal','MontoEsperado','MontoRecibido','Estado','CreatedAt','Origen','UberSemanaID'],
+    quotaAdjustments:['VehicleID','FechaProgramada','CuotaTotal','Diferida','FinOriginal'],
+    uberWeeks:['UberSemanaID','VehicleID','Semana','FechaProgramada','Cuota','Estado']
+  };
+  Object.keys(fields).forEach(key=>data[key]=data[key].map(row=>selectFields_(row,fields[key])));
+  data.dannyPlan=dannyPlan?.map(row=>selectFields_(row,['date','week','amount','state','deferred']))||[];
+  data.reversedPayments=data.reversedPayments.map(collectionReversal_);
+  return data;
 }
 
-function markPayment_(body,device){
+function collectionExpectedPayment_(book, vehicle, date) {
+  const plans=sheetObjects_(book.getSheetByName('Plan_Pagos')).filter(row=>String(row.VehicleID)===String(vehicle.VehicleID));
+  const explicit=plans.find(row=>ymd_(row.FechaProgramada)===date);
+  if (explicit) return num_(explicit.CuotaTotal||vehicle.CuotaSemanal);
+  if (!plans.length && calendarQuotaDates_(vehicle).includes(date)) return num_(vehicle.CuotaSemanal);
+  if (date<operationalTuesday_() && bool_(vehicle.PlanIntegracionActiva) && vehicle.PlanSheetTab) {
+    const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
+    const pending=legacyObligationsTo_(tab,date).find(row=>row.date===date && pendingStatus_(row.state));
+    if (pending?.hasAmount) return pending.amount;
+  }
+  return 0;
+}
+
+function markPayment_(body,device,session){
   const requested=num_(body.montoRecibido),vehicleId=String(body.vehicleId||''),date=ymd_(body.fechaProgramada);
   let expected=num_(body.montoEsperado);
   if(requested<=0)return{ok:false,message:'El abono debe ser mayor a ₡0.'};
@@ -243,6 +377,20 @@ function markPayment_(body,device){
   const startedAt = Date.now();
   const vehicle=vehicleObjectById_(vehicleId);
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()), sh=ss.getSheetByName('Pagos_Reales');
+  const collections=session?.role==='collections';
+  if (collections) {
+    if (!vehicle || !/^\d{4}-\d{2}-\d{2}$/.test(String(body.fechaProgramada||'')) ||
+        ['FINALIZADO','CANCELADO'].includes(String(vehicle.OperacionEstado||vehicle.Estado).toUpperCase())) {
+      return {ok:false,message:'Seleccioná una cuota de un vehículo activo.'};
+    }
+    const reference=String(body.pagoId||'').trim();
+    if (reference && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(reference)) {
+      return {ok:false,message:'La referencia del abono no es válida.'};
+    }
+    const note=String(body.nota||'').slice(0,500);
+    body={...body,planId:vehicleId+'|'+date,fechaReal:Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd'),
+      origen:'MANUAL',uberSemanaId:'',nota:/^\s*[=+@-]/.test(note)?"'"+note:note};
+  }
   const adjusted = readQuotaAdjustments_(ss).find(row=>String(row.VehicleID)===vehicleId && ymd_(row.FechaProgramada)===date);
   if (adjusted) expected=num_(adjusted.CuotaTotal);
   const dannyQuota = vehicleId === DANNY_VEHICLE_ID_ && bool_(vehicle?.PlanIntegracionActiva)
@@ -252,6 +400,8 @@ function markPayment_(body,device){
     expected = dannyQuota.amount;
     if (expected <= 0) return {ok:false, message:'Esta semana no tiene cobro. El monto está diferido al final.'};
   }
+  if (collections && !adjusted && !dannyQuota) expected=collectionExpectedPayment_(ss,vehicle,date);
+  if (collections && expected<=0) return {ok:false,message:'La fecha no corresponde a una cuota disponible para cobrar.'};
   const paymentId = String(body.pagoId || '').trim();
   if (paymentId) {
     const existing = sheetObjects_(sh).find(payment => String(payment.PagoID) === paymentId);
@@ -964,7 +1114,8 @@ function pendingDueObligations_(rows,todayIso){
   return rows.filter(r=>pendingStatus_(r.state)&&r.date<todayIso);
 }
 
-function getPlanDashboard_(){
+function getPlanDashboard_(body, actor, session){
+  const collections=session?.role==='collections';
   const main=SpreadsheetApp.openById(mainSpreadsheetId_()),vehicles=sheetObjects_(main.getSheetByName('Vehiculos')).filter(v=>String(v.OperacionEstado||'ACTIVO').toUpperCase()==='ACTIVO');
   const legacy=SpreadsheetApp.openById(planSpreadsheetId_()),todayIso=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd'),cards=[];
   vehicles.forEach(v=>{
@@ -973,12 +1124,12 @@ function getPlanDashboard_(){
     if(tab&&integration){
       const sh=legacy.getSheetByName(tab);
       if(sh){
-        card.summary=sh.getRange(1,1,6,2).getDisplayValues();
+        if (!collections) card.summary=sh.getRange(1,1,6,2).getDisplayValues();
         const rows=legacyObligationsTo_(sh,todayIso);
         card.legacyPending=pendingDueObligations_(rows,todayIso).map(r=>({row:r.row,week:r.week,date:r.date,state:r.state||'Pendiente',quota:r.amount}));
       }
     }
-    cards.push(card);
+    cards.push(collections ? selectFields_(card,['vehicleId','integrationActive','legacyPending']) : card);
   });
   return{ok:true,cards:cards};
 }
