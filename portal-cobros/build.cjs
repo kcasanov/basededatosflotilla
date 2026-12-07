@@ -7,13 +7,12 @@ let html = read('index.html');
 
 html = html.replace('<body class="auth-locked">', '<body class="auth-locked collections-only" data-collections-portal="true">')
   .replace('<title>Base de Datos Flotilla</title>', '<title>Flotilla · Cobros</title>')
-  .replace('<p class="authSub">Acceso privado</p>', '<p class="authSub">Acceso de cobros</p>')
+  .replace('<p class="authSub">Acceso privado</p>', '<p class="authSub">Acceso de cobros con tu cuenta autorizada de Google</p>')
   .replace('<label for="loginMode">Tipo de acceso</label>', '')
   .replace('<select id="loginMode">', '<select id="loginMode" hidden aria-label="Tipo de acceso">')
   .replace('<option value="admin">Administración</option>', '')
-  .replace('<div id="collectionsLoginFields" hidden>', '<div id="collectionsLoginFields">')
   .replace('<div id="pinOnlyFields">', '<div id="pinOnlyFields" hidden>')
-  .replace('autocomplete="username" autocapitalize="none"', 'autocomplete="username" autocapitalize="none" value="tiffany"')
+  .replace('class="authButton" type="button">Ingresar</button>', 'class="authButton" type="button">Entrar con Google</button>')
   .replace(/<script src="https:\/\/cdn\.jsdelivr\.net\/npm\/tesseract\.js@5\/dist\/tesseract\.min\.js" defer><\/script>\r?\n/, '')
   .replace(/<script src="\.\/expenses\.js\?v=\d+"><\/script>\r?\n/, '');
 

@@ -6,6 +6,9 @@ const SESSION_PREFIX = 'session_';
 const COLLECTION_SESSION_PREFIX_ = 'collection_session_';
 const COLLECTION_TOKEN_PREFIX_ = 'tc_';
 const COLLECTION_KEY_PROPERTY_ = 'FLOTILLA_TIFFANY_KEY_HASH';
+const COLLECTION_GOOGLE_EMAIL_PROPERTY_ = 'FLOTILLA_TIFFANY_GOOGLE_EMAIL';
+const COLLECTION_GOOGLE_BRIDGE_PROPERTY_ = 'FLOTILLA_COBROS_GOOGLE_SHARED_KEY';
+const COLLECTION_GOOGLE_PROOF_MS_ = 60000;
 const COLLECTION_USERNAME_ = 'tiffany';
 const COLLECTION_ACTIONS_ = new Set([
   'bootstrap','getPlanDashboard','getQuotaEdit','markPayment','unmarkPayment','reverseUberWeek','editVehicleQuota'
@@ -36,6 +39,7 @@ function doPost(e) {
     switch (action) {
       case 'login': result = login_(body); break;
       case 'loginCollections': result = loginCollections_(body); break;
+      case 'loginCollectionsGoogle': result = loginCollectionsGoogle_(body); break;
       case 'getCollectionsAccess': result = protected_(body, getCollectionsAccess_); break;
       case 'rotateCollectionsAccess': result = protected_(body, rotateCollectionsAccess_); break;
       case 'revokeCollectionsAccess': result = protected_(body, revokeCollectionsAccess_); break;
@@ -185,6 +189,7 @@ function loginCollections_(body) {
   const lock=LockService.getScriptLock();
   if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Intentá ingresar nuevamente.'};
   try {
+    if (collectionGoogleSettings_(properties)) return {ok:false,message:'Ingresá con Google desde el portal de cobros.'};
     if (!secureEqual_(actual,properties.getProperty(COLLECTION_KEY_PROPERTY_))) return denied;
     const session=COLLECTION_TOKEN_PREFIX_+randomSession_(), now=Date.now();
     sessionProperties_(properties).filter(item=>!sessionIsCurrent_(item.data,now))
@@ -194,12 +199,54 @@ function loginCollections_(body) {
   } finally { lock.releaseLock(); }
 }
 
+function collectionGoogleSettings_(properties) {
+  const email=String(properties.getProperty(COLLECTION_GOOGLE_EMAIL_PROPERTY_)||'').trim().toLowerCase();
+  const key=String(properties.getProperty(COLLECTION_GOOGLE_BRIDGE_PROPERTY_)||'');
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && /^[0-9a-f]{64}$/.test(key) ? {email,key} : null;
+}
+
+function loginCollectionsGoogle_(body) {
+  const denied={ok:false,message:'Esta cuenta de Google no tiene acceso a Cobros.'};
+  const email=String(body.googleEmail||'').trim().toLowerCase();
+  const stamp=body.googleIssuedAt, nonce=String(body.googleNonce||'');
+  const signature=String(body.googleSignature||''), device=safeDevice_(body.deviceId);
+  if (!Number.isSafeInteger(stamp) || Math.abs(Date.now()-stamp)>COLLECTION_GOOGLE_PROOF_MS_ ||
+      !/^[0-9a-f-]{36}$/i.test(nonce) || !/^[0-9a-f]{64}$/.test(signature) ||
+      !/^google_[0-9a-f]{64}$/.test(device)) return denied;
+  const properties=props_(), settings=collectionGoogleSettings_(properties);
+  if (!settings || settings.email!==email) return denied;
+  const material=JSON.stringify(['flotilla-cobros-google-v1',email,device,stamp,nonce]);
+  const expected=Utilities.computeHmacSha256Signature(material,settings.key,Utilities.Charset.UTF_8)
+    .map(byte=>('0'+(byte&255).toString(16)).slice(-2)).join('');
+  if (!secureEqual_(signature,expected)) return denied;
+
+  const lock=LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Intentá ingresar nuevamente.'};
+  try {
+    const current=collectionGoogleSettings_(properties);
+    if (!current || current.email!==email || !secureEqual_(current.key,settings.key) ||
+        Math.abs(Date.now()-stamp)>COLLECTION_GOOGLE_PROOF_MS_) return denied;
+    const nonceKey='google_cobros_nonce_'+nonce;
+    if (cache_().get(nonceKey)) return denied;
+    cache_().put(nonceKey,'1',2*COLLECTION_GOOGLE_PROOF_MS_/1000);
+    const session=COLLECTION_TOKEN_PREFIX_+randomSession_(), now=Date.now();
+    sessionProperties_(properties).filter(item=>!sessionIsCurrent_(item.data,now))
+      .forEach(item=>properties.deleteProperty(item.key));
+    properties.setProperty(sessionKey_(session),JSON.stringify({device,createdAt:now,googleEmail:email,googleKeyHash:hash_(current.key)}));
+    log_('AUTH','Tiffany','COLLECTION_GOOGLE_LOGIN','Sesión de Cobros iniciada con Google','Tiffany');
+    return {ok:true,sessionToken:session,role:'collections'};
+  } finally { lock.releaseLock(); }
+}
+
 function getCollectionsAccess_() {
-  return {ok:true,username:COLLECTION_USERNAME_,active:!!props_().getProperty(COLLECTION_KEY_PROPERTY_)};
+  const properties=props_(), google=collectionGoogleSettings_(properties);
+  return {ok:true,username:COLLECTION_USERNAME_,active:!!google||!!properties.getProperty(COLLECTION_KEY_PROPERTY_),
+    googleEmail:google?.email||null};
 }
 
 function rotateCollectionsAccess_(body, device) {
   const properties=props_();
+  if (collectionGoogleSettings_(properties)) return {ok:false,message:'El acceso de Tiffany está configurado con Google.'};
   const password=randomSession_();
   properties.setProperty(COLLECTION_KEY_PROPERTY_,hash_(password));
   revokeCollectionSessions_(properties);
@@ -210,6 +257,7 @@ function rotateCollectionsAccess_(body, device) {
 function revokeCollectionsAccess_(body, device) {
   const properties=props_();
   properties.deleteProperty(COLLECTION_KEY_PROPERTY_);
+  properties.deleteProperty(COLLECTION_GOOGLE_EMAIL_PROPERTY_);
   revokeCollectionSessions_(properties);
   log_('AUTH','Tiffany','COLLECTION_ACCESS_REVOKED','Acceso de cobros deshabilitado',device);
   return {ok:true,username:COLLECTION_USERNAME_,active:false};
@@ -256,7 +304,10 @@ function validateSession_(body) {
   }
   if (data.device!==safeDevice_(body.deviceId)) return {ok:false};
   if (key.startsWith(COLLECTION_SESSION_PREFIX_)) {
-    if (!secureEqual_(data.keyHash,p.getProperty(COLLECTION_KEY_PROPERTY_))) return {ok:false};
+    const google=collectionGoogleSettings_(p);
+    if (google) {
+      if (data.googleEmail!==google.email || !secureEqual_(data.googleKeyHash,hash_(google.key))) return {ok:false};
+    } else if (!secureEqual_(data.keyHash,p.getProperty(COLLECTION_KEY_PROPERTY_))) return {ok:false};
     return {ok:true,role:'collections'};
   }
   return {ok:true,role:'admin'};

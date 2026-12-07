@@ -145,16 +145,16 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   <div class="authCard">
     <div class="authMark">BD</div>
     <h1>Base de Datos Flotilla</h1>
-    <p class="authSub">Acceso de cobros</p>
+    <p class="authSub">Acceso de cobros con tu cuenta autorizada de Google</p>
 
     
     <select id="loginMode" hidden aria-label="Tipo de acceso">
       
       <option value="collections">Cobros</option>
     </select>
-    <div id="collectionsLoginFields">
+    <div id="collectionsLoginFields" hidden>
       <label for="loginUsername">Usuario</label>
-      <input id="loginUsername" type="text" autocomplete="username" autocapitalize="none" value="tiffany" maxlength="40">
+      <input id="loginUsername" type="text" autocomplete="username" autocapitalize="none" maxlength="40">
       <label for="loginPassword">Clave</label>
       <input id="loginPassword" type="password" autocomplete="current-password" maxlength="100">
     </div>
@@ -169,7 +169,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
       <div class="authHint">Después de 2 intentos incorrectos se requiere PIN + token temporal.</div>
     </div>
 
-    <button id="loginButton" class="authButton" type="button">Ingresar</button>
+    <button id="loginButton" class="authButton" type="button">Entrar con Google</button>
     <div id="loginMessage" class="authMessage"></div>
     <button id="requestTokenButton" class="authLink" type="button" style="display:none">Enviar nuevo token</button>
   </div>
@@ -553,6 +553,7 @@ function isCollectionsRole() { return sessionRole === 'collections'; }
 function isCollectionsPortal() { return document.body.dataset.collectionsPortal === 'true'; }
 function flotillaPreferences() { return isCollectionsPortal() ? sessionStorage : localStorage; }
 function loginPayload() {
+  if (isCollectionsPortal()) return {action:'loginCollectionsGoogle',payload:{}};
   if ($('loginMode')?.value === 'collections') {
     const username = $('loginUsername').value.trim(), password = $('loginPassword').value.trim();
     if (!username || !password) { authMsg('Ingresá tu usuario y tu clave.'); return null; }
@@ -2521,8 +2522,10 @@ async function manageCollectionsAccessV5(action) {
     if (!result.ok) throw new Error(result.message||'No se pudo confirmar el acceso.');
     dialog.dataset.active=String(result.active);
     rotate.textContent=result.active?'Renovar clave':'Generar clave';
+    rotate.hidden=!!result.googleEmail;
     revoke.hidden=!result.active;
-    status.textContent=result.active?'Acceso de cobros activo.':'Acceso de cobros desactivado.';
+    status.textContent=result.googleEmail?'Acceso con Google · '+result.googleEmail
+      : result.active?'Acceso de cobros activo.':'Acceso de cobros desactivado.';
     if (result.password) {
       key.value=result.password;
       credential.hidden=false;
