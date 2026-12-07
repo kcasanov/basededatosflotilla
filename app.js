@@ -15,6 +15,7 @@ const INTEREST_FACTOR = 0.006;
 const APP_BASE = location.pathname.startsWith('/kcasanova/baseflotilla') ? '/kcasanova/baseflotilla' : '';
 const BACKEND_URL = APP_BASE + '/api';
 const SESSION_KEY = 'flotilla_session';
+const COLLECTIONS_LOGOUT_KEY = 'flotilla_collections_signed_out';
 const SESSION_SNAPSHOT_KEY = 'flotilla_bootstrap_snapshot_v34';
 let sessionRole = '';
 const collectionViews = new Set(['semana','historial']);
@@ -1068,6 +1069,7 @@ function authMsg(text, ok = false) {
   const el = $('loginMessage'); el.textContent = text || ''; el.style.color = ok ? '#93dfb2' : '#f0b7b7';
 }
 function unlockApp() {
+  if (isCollectionsPortal() && isCollectionsRole()) sessionStorage.removeItem(COLLECTIONS_LOGOUT_KEY);
   document.body.classList.toggle('collections-only',isCollectionsRole());
   const scope=$('scopeSelector')?.value || 'PERSONAL';
   if (isCollectionsRole()) {
@@ -1093,6 +1095,7 @@ async function closeFlotillaSession() {
   const button = $('logoutButton');
   if (button.disabled) return;
   const sessionToken = sessionStorage.getItem(SESSION_KEY);
+  if (isCollectionsPortal()) sessionStorage.setItem(COLLECTIONS_LOGOUT_KEY, '1');
   lockApp();
   setTokenRequired(false);
   authMsg('Cerrando sesión…', true);
@@ -1187,6 +1190,26 @@ function bindAuthUI() {
   }
 }
 
+async function startFlotillaSession() {
+  if (!isCollectionsPortal()) return validateExistingSession();
+
+  const button = $('loginButton');
+  if (sessionStorage.getItem(COLLECTIONS_LOGOUT_KEY)) {
+    button.hidden = false;
+    authMsg('Sesión cerrada.', true);
+    return;
+  }
+
+  button.hidden = true;
+  authMsg('Comprobando tu cuenta de Google…', true);
+  try {
+    const restored = await validateExistingSession();
+    if (!restored && !sessionStorage.getItem(SESSION_KEY)) await submitLogin();
+  } finally {
+    button.hidden = false;
+  }
+}
+
 function init() {
   // Auth first: even if another optional UI initializer fails, login stays usable.
   bindAuthUI();
@@ -1209,7 +1232,7 @@ function init() {
   applyTheme(flotillaPreferences().getItem('flotilla_theme') || 'light');
 
   $('firma').value = isoDate(crTodayUTC()); recalcQuote();
-  validateExistingSession();
+  void startFlotillaSession();
 }
 
 window.markWeekRowPaid = markWeekRowPaid;
