@@ -22,6 +22,7 @@ function isCollectionsRole() { return sessionRole === 'collections'; }
 function isCollectionsPortal() { return document.body.dataset.collectionsPortal === 'true'; }
 function flotillaPreferences() { return isCollectionsPortal() ? sessionStorage : localStorage; }
 function loginPayload() {
+  if (isCollectionsPortal()) return {action:'loginCollectionsGoogle',payload:{}};
   if ($('loginMode')?.value === 'collections') {
     const username = $('loginUsername').value.trim(), password = $('loginPassword').value.trim();
     if (!username || !password) { authMsg('Ingresá tu usuario y tu clave.'); return null; }

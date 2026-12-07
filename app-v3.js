@@ -759,8 +759,10 @@ async function manageCollectionsAccessV5(action) {
     if (!result.ok) throw new Error(result.message||'No se pudo confirmar el acceso.');
     dialog.dataset.active=String(result.active);
     rotate.textContent=result.active?'Renovar clave':'Generar clave';
+    rotate.hidden=!!result.googleEmail;
     revoke.hidden=!result.active;
-    status.textContent=result.active?'Acceso de cobros activo.':'Acceso de cobros desactivado.';
+    status.textContent=result.googleEmail?'Acceso con Google · '+result.googleEmail
+      : result.active?'Acceso de cobros activo.':'Acceso de cobros desactivado.';
     if (result.password) {
       key.value=result.password;
       credential.hidden=false;
