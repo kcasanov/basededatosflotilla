@@ -1205,7 +1205,7 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
       $('loginPin').value = '';
       $('loginToken').value = '';
       $('loginPassword').value = '';
-      if (sessionRole) {
+      if (sessionRole && !isCollectionsPortal()) {
         location.reload();
         return;
       }
