@@ -12,7 +12,8 @@ html = html.replace('<body class="auth-locked">', '<body class="auth-locked coll
   .replace('<select id="loginMode">', '<select id="loginMode" hidden aria-label="Tipo de acceso">')
   .replace('<option value="admin">Administración</option>', '')
   .replace('<div id="pinOnlyFields">', '<div id="pinOnlyFields" hidden>')
-  .replace('class="authButton" type="button">Ingresar</button>', 'class="authButton" type="button">Entrar con Google</button>')
+  .replace('class="authButton" type="button">Ingresar</button>', 'class="authButton" type="button" hidden>Entrar con Google</button>')
+  .replace('id="loginMessage" class="authMessage"', 'id="loginMessage" class="authMessage" role="status"')
   .replace(/<script src="https:\/\/cdn\.jsdelivr\.net\/npm\/tesseract\.js@5\/dist\/tesseract\.min\.js" defer><\/script>\r?\n/, '')
   .replace(/<script src="\.\/expenses\.js\?v=\d+"><\/script>\r?\n/, '');
 
