@@ -17,7 +17,12 @@ const loadProductionDataV22 = loadProductionData;
 
 function openPaymentRowsV3(vehicleId) {
   const v = contractVehicles.find(x => x.id === vehicleId);
-  const current = rowsForCurrentWeek().filter(r => r.vehicleId === vehicleId);
+  if (!v) return [];
+  const tuesday=weekDate(), start=new Date(tuesday), end=new Date(tuesday);
+  start.setUTCDate(start.getUTCDate()-1);
+  end.setUTCDate(end.getUTCDate()+5);
+  const current=v.entity==='PERSONAL' ? rowsForCurrentWeek().filter(r => r.vehicleId === vehicleId) :
+    scheduledEventsForVehicle(v,start,end).map(event=>({...event,...effectivePaymentState(event),key:paymentKey(v.id,event.date)}));
   const late = getLateRows().filter(r => r.vehicleId === vehicleId);
   const map = new Map();
   [...late, ...current].forEach(r => map.set(r.key, r));
@@ -28,8 +33,8 @@ function openPaymentRowsV3(vehicleId) {
   if (v && dash && Array.isArray(dash.legacyPending)) {
     dash.legacyPending.forEach(p => {
       const date = normalizeSheetDate(p.date); if (!date) return;
-      const key = paymentKey(vehicleId, date), st = getPaymentState(vehicleId, date), amount = Number(p.quota || v.weekly || 0);
-      if (!map.has(key)) map.set(key, {
+      const key = paymentKey(vehicleId, date), st = getPaymentState(vehicleId, date), amount = Number(p.quota ?? v.weekly ?? 0);
+      map.set(key, {
         planId:key, vehicleId, vehicle:v.name, date, visualDate:date, amount,
         received:Number(st.received || 0), realDate:st.realDate || '', status:st.status || 'Pendiente',
         pagoId:st.pagoId || '', key, source:'legacy', legacyWeek:Number(p.week || 0)
@@ -62,7 +67,7 @@ getLateRows = function () {
       const scheduledWeek = operationalTuesday(parseDate(date));
       if (scheduledWeek >= cutoff) return;
       const key = paymentKey(v.id, date), st = getPaymentState(v.id, date);
-      const amount = Number(p.quota || v.weekly || 0), missing = Math.max(0, amount - Number(st.received || 0));
+      const amount = Number(p.quota ?? v.weekly ?? 0), missing = Math.max(0, amount - Number(st.received || 0));
       if (missing <= .5) return;
       const weeksLate = (cutoff - scheduledWeek) / 604800000;
       map.set(key, {
@@ -95,7 +100,7 @@ renderWeek = function () {
       <td><span class="statuspill ${s.paid ? 'ok' : s.partial ? 'partial' : 'pending'}">${label}</span></td>
       <td>${escapeHtmlV3(r.vehicle)}${r.merged ? ' <span class="statuspill pending">fecha especial</span>' : ''}</td>
       <td>${fmtShort(r.date)}</td><td>${money(r.amount)}</td><td>${money(r.received)}</td><td><b>${money(s.pending)}</b></td><td>${fmtShort(r.realDate)}</td>
-      <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${quotaEditButtonV5(r)}${undoLastPaymentButtonV5(r)}${!isCollectionsRole() && isUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
+      <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${quotaEditButtonV5(r)}${undoLastPaymentButtonV5(r)}${canOpenUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
     </tr>`;
   }).join('') : '<tr><td colspan="8">No hay pagos programados para esta semana.</td></tr>';
 
@@ -368,6 +373,11 @@ function isUberV3(vehicleId) {
   return !!v && v.paymentType === 'UBER';
 }
 
+function canOpenUberV3(vehicleId) {
+  const vehicle=contractVehicles.find(v=>v.id===vehicleId);
+  return isUberV3(vehicleId) && (!isCollectionsRole() || (backendCapabilities.safeUber && vehicle.planIntegrationActive));
+}
+
 async function loadPlanDashboardV3(force = false) {
   if (planDashboardRequestV3) return planDashboardRequestV3;
   if (planDashboardLoadedV3 && !force) { renderUberV3(); return true; }
@@ -399,16 +409,16 @@ async function loadPlanDashboardV3(force = false) {
 }
 function dashboardCardV3(vehicleId) { return planDashboardV3.find(c => c.vehicleId === vehicleId) || null; }
 function renderUberV3() {
-  if (isCollectionsRole()) return;
   const box = $('uberCards'); if (!box) return;
-  const vehicles = contractVehicles.filter(v => v.entity === 'PERSONAL' && !['FINALIZADO','CANCELADO'].includes(v.operationStatus || 'ACTIVO'));
+  const vehicles = contractVehicles.filter(v => (v.entity === 'PERSONAL' || canOpenUberV3(v.id)) &&
+    !['INACTIVO','FINALIZADO','CANCELADO'].includes(v.operationStatus || 'ACTIVO'));
   if (!vehicles.length) { box.innerHTML = '<div class="placeholder">No hay vehículos activos.</div>'; return; }
   box.innerHTML = vehicles.map(v => {
     const open = openPaymentRowsV3(v.id), pending = open.filter(r => duePendingWeekV3(r)), pendingAmt = pending.reduce((s,r)=>s+paymentStatusV3(r).pending,0), dash = dashboardCardV3(v.id);
-    const type = v.paymentType || 'SIN_CONFIGURAR', isUber = type === 'UBER';
+    const type = v.paymentType || 'SIN_CONFIGURAR', isUber = canOpenUberV3(v.id);
     return `<article class="vehicleControlCard ${isUber ? 'uberCard' : 'personalCard'}" id="controlCard_${safeIdV3(v.id)}">
       <button class="vehicleCardHead" onclick="toggleVehicleCardV3('${v.id}')">
-        <span><b>${escapeHtmlV3(v.name)}</b><small>${escapeHtmlV3(v.driver || 'Chofer sin configurar')} · ${type === 'UBER' ? 'Uber' : type === 'PERSONAL' ? 'Uso personal' : 'Sin configurar'}</small></span>
+        <span><b>${escapeHtmlV3(v.name)}</b><small>${escapeHtmlV3(v.driver || 'Chofer sin configurar')} · ${type === 'UBER' ? 'Uber' : type === 'PERSONAL' ? 'Uso personal' : 'Sin configurar'}${v.entity==='CATA'?' · Cata':v.entity==='NEGOCIO'?' · Sociedad':''}</small></span>
         <span class="cardTotals"><b>${money(v.weekly)}</b><small>${pending.length ? pending.length+' pendiente'+(pending.length===1?'':'s')+' · '+money(pendingAmt) : 'Al día'}</small></span>
       </button>
       <div class="vehicleCardBody ${isUber ? '' : 'collapsed'}" data-card-body="${v.id}">
@@ -419,7 +429,7 @@ function renderUberV3() {
 }
 function personalBodyV3(v, rows) {
   const pending = rows.filter(r => duePendingWeekV3(r));
-  return `<div class="personalCompact"><div class="note">Uso personal: no se muestra el cuadro de Uber.</div>${pending.length ? pending.map(r=>`<div class="pendingWeekLine"><span>${fmtShort(r.date)} · cuota ${money(r.amount)}</span><b>Pendiente ${money(paymentStatusV3(r).pending)}</b><button class="light miniBtn" onclick="jumpToWeekV3('${r.date}')">Ver semana</button></div>`).join('') : '<div class="placeholder smallPlaceholder">No hay semanas pendientes.</div>'}</div>`;
+  return `<div class="personalCompact"><div class="note">Uso personal: no se muestra el cuadro de Uber.</div>${pending.length ? pending.map(r=>`<div class="pendingWeekLine"><span>${fmtShort(r.date)} · cuota ${money(r.amount)}</span><b>Pendiente ${money(paymentStatusV3(r).pending)}</b><button class="light miniBtn" onclick="openPaymentV3('${escapeHtmlV3(encodeURIComponent(r.key).replace(/'/g,'%27'))}')">Abonar</button></div>`).join('') : '<div class="placeholder smallPlaceholder">No hay semanas pendientes.</div>'}</div>`;
 }
 function uberBodyV3(v, dash, rows) {
   const currentDate=isoDate(operationalTuesday()),saved=uberWeeksV3.find(u=>u.vehicleId===v.id&&u.date===currentDate),carry=uberCarryV3(v,currentDate);
@@ -437,7 +447,7 @@ function uberBodyV3(v, dash, rows) {
     </div>
     <div class="uberForm" data-uber-form="${v.id}"><div class="note">Vigente: Semana ${uberWeekNumberV3(v,currentWeekIso)} · ${fmtShort(currentWeekIso)}<br>Arrastre: ${money(uberCarryV3(v,currentWeekIso))}</div>
       <label>Semana a actualizar</label><select data-field="targetDate">${targetOptions || '<option value="">No hay cuota visible</option>'}</select>
-      ${v.id==='s1' ? '<div class="actions"><button class="light" type="button" onclick="openDannyQuotaV3()">Editar cuota</button></div>' : ''}
+      <div class="actions"><button class="light" type="button" onclick="editUberQuotaFromCardV3('${v.id}')">Editar cuota</button></div>
       <label>Screenshot de Uber</label><input data-field="screenshot" type="file" accept="image/*">
       <div class="actions"><button class="light miniBtn" onclick="readUberScreenshotV3('${v.id}')">Leer screenshot</button></div>
       <div data-field="ocrStatus" class="miniNote">La lectura automática es una ayuda; confirmá los montos antes de guardar.</div>
@@ -449,10 +459,10 @@ function uberBodyV3(v, dash, rows) {
         <div><label>Efectivo al chofer</label><input data-field="cash" type="number" step="0.01"></div>
       </div>
       <textarea data-field="ocrText" style="display:none"></textarea>
-      <div class="actions"><button class="dark" onclick="saveUberWeekV3('${v.id}')">Guardar semana Uber</button></div>
+      <div class="actions"><button class="dark" data-field="save" onclick="saveUberWeekV3('${v.id}')">Guardar semana Uber</button></div>
     </div>
   </div>
-  <div class="pendingWeeks"><h3>Semanas Uber registradas</h3>${uberWeeksV3.filter(u=>u.vehicleId===v.id).sort((a,b)=>b.date.localeCompare(a.date)).map(u=>`<div class="movementRow"><span>Semana ${u.week} · ${fmtShort(u.date)}</span><b>${escapeHtmlV3(paymentStatusV3({amount:u.quota || v.weekly,received:getPaymentState(v.id,u.date).received}).paid?'PAGADA':u.status)}</b></div>`).join('')}<h3>Semanas pendientes</h3>${pendingWeeks.length ? pendingWeeks.map(r=>`<div class="pendingWeekLine"><span>${fmtShort(r.date)} · ${money(r.received)} de ${money(r.amount)}</span><b>${money(paymentStatusV3(r).pending)} pendiente</b><button class="light miniBtn" onclick="jumpToWeekV3('${r.date}')">Ver</button></div>`).join('') : '<div class="placeholder smallPlaceholder">Sin semanas pendientes.</div>'}</div>`;
+  <div class="pendingWeeks"><h3>Semanas Uber registradas</h3>${uberWeeksV3.filter(u=>u.vehicleId===v.id).sort((a,b)=>b.date.localeCompare(a.date)).map(u=>`<div class="movementRow"><span>Semana ${u.week} · ${fmtShort(u.date)}</span><b>${escapeHtmlV3(paymentStatusV3({amount:u.quota || v.weekly,received:getPaymentState(v.id,u.date).received}).paid?'PAGADA':u.status)}</b></div>`).join('')}<h3>Semanas atrasadas</h3>${pendingWeeks.length ? pendingWeeks.map(r=>`<div class="pendingWeekLine"><span>${fmtShort(r.date)} · ${money(r.received)} de ${money(r.amount)}</span><b>${money(paymentStatusV3(r).pending)} pendiente</b><button class="light miniBtn" onclick="openPaymentV3('${escapeHtmlV3(encodeURIComponent(r.key).replace(/'/g,'%27'))}')">Abonar</button></div>`).join('') : '<div class="placeholder smallPlaceholder">Sin semanas pendientes.</div>'}</div>`;
 }
 function toggleVehicleCardV3(vehicleId) {
   const body = document.querySelector(`[data-card-body="${CSS.escape(vehicleId)}"]`); if (body) body.classList.toggle('collapsed');
@@ -677,9 +687,15 @@ async function saveDannyQuotaV3(event) {
 }
 window.openDannyQuotaV3=openDannyQuotaV3;
 
+function editUberQuotaFromCardV3(vehicleId) {
+  const date=fieldV3(uberFormV3(vehicleId),'targetDate')?.value;
+  if (date) return openVehicleQuotaV5(encodeURIComponent(paymentKey(vehicleId,date)),vehicleId==='s1');
+}
+
 async function saveUberWeekV3(vehicleId) {
   if(!backendCapabilities.safeUber)return alert('El Apps Script activo debe actualizarse con Code.gs antes de guardar Uber.');
-  const form=uberFormV3(vehicleId); if(!form)return;
+  const form=uberFormV3(vehicleId), button=fieldV3(form,'save');
+  if(!form || button.disabled)return;
   const date=fieldV3(form,'targetDate').value; if(!date)return alert('Seleccioná la semana que querés actualizar.');
   if(['gains','cash'].some(k=>!fieldV3(form,k).value.trim()))return alert('Completá ganancias y efectivo; ingresá 0 si corresponde.');
   const payload={
@@ -688,24 +704,33 @@ async function saveUberWeekV3(vehicleId) {
     ajustesAnteriores:Number(fieldV3(form,'adjustments').value||0),efectivoChofer:Math.abs(Number(fieldV3(form,'cash').value||0)),ocrTexto:fieldV3(form,'ocrText').value||''
   };
   if(!confirm(`Guardar actualización Uber para ${fmtShort(date)}?`))return;
+  const inputKey=JSON.stringify(payload);
+  if (form.dataset.saveInput!==inputKey) {
+    form.dataset.saveInput=inputKey;
+    form.dataset.saveRequestId=crypto.randomUUID();
+  }
+  payload.requestId=form.dataset.saveRequestId;
   const uberFundingWeek=paymentDistributionForMovement(date,isoDate(crTodayUTC()));
   const uberFundingTuesday=uberFundingWeek.week?parseDate(uberFundingWeek.week):operationalTuesday();
   const uberIsPersonal=(contractVehicles.find(v=>v.id===vehicleId)?.entity||'PERSONAL')==='PERSONAL';
-  const beforeCentral=uberIsPersonal?centralFundingSnapshot(uberFundingTuesday):null;
+  const confirmPersonalFunding=uberIsPersonal && !isCollectionsRole();
+  const beforeCentral=confirmPersonalFunding?centralFundingSnapshot(uberFundingTuesday):null;
+  button.disabled=true;
   try{
     const r=await backend('saveUberWeek',payload); if(!r.ok)throw new Error(r.message||'No se pudo guardar');
     await loadProductionData(); await loadPlanDashboardV3(true); renderAll();
     alert(`Semana guardada. Disponible Uber: ${money(r.rawAvailable)} · saldo arrastrado: ${money(r.carryIn||0)} · pendiente de esa cuota: ${money(r.targetPending)}${Number(r.unapplied||0)>0?' · sobrante no arrastrado: '+money(r.unapplied):''}.`);
-    if(uberIsPersonal)await offerCentralFunding(beforeCentral,uberFundingTuesday);
+    if(confirmPersonalFunding)await offerCentralFunding(beforeCentral,uberFundingTuesday);
     reportManagedPaymentSyncV5(r.globalDistribution);
   }catch(e){alert(e.message||'Error guardando Uber');}
+  finally{button.disabled=false;}
 }
 
 function jumpToWeekV3(date) {
   const base=operationalTuesday(), target=operationalTuesday(parseDate(date)); weekOffset=Math.round((target-base)/604800000); goToView('semana'); renderWeek(); renderVehicles();
 }
 function jumpToVehicleWeekV3(vehicleId) { weekOffset=0; goToView('semana'); renderWeek(); }
-function openUberFromWeekV3(vehicleId) { if (isCollectionsRole()) return; goToView('uber'); loadPlanDashboardV3().then(()=>setTimeout(()=>{const el=$('controlCard_'+safeIdV3(vehicleId));if(el)el.scrollIntoView({behavior:'smooth',block:'start'});},80)); }
+function openUberFromWeekV3(vehicleId) { if (!canOpenUberV3(vehicleId)) return; goToView('uber'); loadPlanDashboardV3().then(()=>setTimeout(()=>{const el=$('controlCard_'+safeIdV3(vehicleId));if(el)el.scrollIntoView({behavior:'smooth',block:'start'});},80)); }
 
 function downloadUberReceiptV3(vehicleId) {
   const v = contractVehicles.find(vehicle => vehicle.id === vehicleId);
@@ -815,9 +840,9 @@ async function saveVehicleConfigV3(vehicleId){
 }
 
 const goToViewV22=goToView;
-goToView=function(id){goToViewV22(id);window.goToView=goToView;if(id==='uber'&&!isCollectionsRole())loadPlanDashboardV3();};
+goToView=function(id){goToViewV22(id);window.goToView=goToView;if(id==='uber')loadPlanDashboardV3();};
 const renderAllV22=renderAll;
-renderAll=function(){renderAllV22();renderUberV3();renderMovementHistory();};
+renderAll=function(){renderAllV22();renderUberV3();renderMovementHistory();renderCollectionsActivityV3();};
 const renderSummaryV22=renderSummary;
 renderSummary=function(){
   if (isCollectionsRole()) return;
@@ -1046,7 +1071,7 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
         pagoId: String(p.PagoID || ''), amount,
         date: normalizeSheetDate(p.FechaReal),
         status: String(p.Estado || ''), note: String(p.Nota || ''),
-        createdAt: String(p.CreatedAt || p.FechaReal || ''), origin: String(p.Origen || 'MANUAL'), uberSemanaId: String(p.UberSemanaID || '')
+        createdAt: String(p.CreatedAt || p.FechaReal || ''), collectionSource:p.collectionSource, origin: String(p.Origen || 'MANUAL'), uberSemanaId: String(p.UberSemanaID || '')
       });
       current.status = current.expected && current.received >= current.expected - .5 ? 'PAGADO' : current.received > 0 ? 'PARCIAL' : 'PENDIENTE';
       paymentState[key] = current;
@@ -1236,6 +1261,64 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
   window.refreshCoreInBackgroundV34 = refreshCoreInBackgroundV34;
   window.refreshPlanInBackgroundV34 = refreshPlanInBackgroundV34;
 })();
+
+const COLLECTIONS_REVIEWED_KEY = 'flotilla_collections_reviewed_through';
+
+function collectionPersonalFundingV3(movements) {
+  const byWeek=new Map();
+  for (const movement of movements) {
+    if (movement.entity!=='PERSONAL') continue;
+    const {week,debtRecovery}=paymentDistributionForMovement(movement.scheduled,movement.date);
+    if (!week) continue;
+    const group=byWeek.get(week)||{operational:0,debtRecovery:0};
+    group[debtRecovery?'debtRecovery':'operational']+=movement.amount;
+    byWeek.set(week,group);
+  }
+  return [...byWeek.entries()].sort(([a],[b])=>b.localeCompare(a)).flatMap(([week,contribution])=>{
+    const date=parseDate(week), cash=cashAllocationForWeek(date), rows=rowsForTuesday(date);
+    const before=allocateExpenses(currentExpenses(rows,date),
+      Math.max(0,cash.operational-contribution.operational),Math.max(0,cash.debtRecovery-contribution.debtRecovery));
+    const after=allocateExpenses(currentExpenses(rows,date),cash.operational,cash.debtRecovery);
+    return after.flatMap((expense,i)=>{
+      const added=expense.assigned-before[i].assigned;
+      if (added<=.005) return [];
+      const status=expense.type==='remainder'?'Remanente':expense.assigned>=expense.need-.005?'Cubierto':'Parcial';
+      return [{week,name:expense.name,added,status}];
+    });
+  });
+}
+
+function renderCollectionsActivityV3() {
+  const card=$('collectionsActivity');
+  if (!card || isCollectionsRole()) return;
+  const reviewed=Number(localStorage.getItem(COLLECTIONS_REVIEWED_KEY))||0, movements=[];
+  const vehicles=new Map(contractVehicles.map(v=>[v.id,v]));
+  for (const [key,state] of Object.entries(paymentState)) {
+    const [vehicleId,scheduled]=key.split('|'), vehicle=vehicles.get(vehicleId);
+    for (const movement of state.movements||[]) {
+      const registered=Date.parse(movement.collectionSource?.registeredAt);
+      if (registered>reviewed) movements.push({...movement,registered,scheduled,vehicle:vehicle?.name||vehicleId,
+        entity:vehicle?.entity||'',paid:state.status==='PAGADO'});
+    }
+  }
+  card.hidden=!movements.length;
+  if (card.hidden) return;
+  movements.sort((a,b)=>b.registered-a.registered);
+  const funding=collectionPersonalFundingV3(movements);
+  const entities={PERSONAL:'Personal',CATA:'Cata',NEGOCIO:'Sociedad'};
+  const total=movements.reduce((sum,item)=>sum+item.amount,0);
+  $('collectionsActivityBody').innerHTML='<p><strong>'+money(total)+'</strong> en '+movements.length+' movimiento'+(movements.length===1?'':'s')+'</p>'+
+    '<div class="table"><table><thead><tr><th>Vehículo</th><th>Cuota</th><th>Recibido</th><th>Monto</th><th>Estado actual</th></tr></thead><tbody>'+
+    movements.map(item=>'<tr><td>'+escapeHtmlV3(item.vehicle)+' · '+(entities[item.entity]||'')+'</td><td>'+fmtShort(item.scheduled)+
+      '</td><td>'+fmtShort(item.date)+'</td><td>'+money(item.amount)+'</td><td>'+(item.paid?'Pagado':'Parcial')+'</td></tr>').join('')+'</tbody></table></div>'+
+    (funding.length ? '<h3>Aportes a gastos personales en Flotilla</h3><div class="table"><table><thead><tr><th>Semana</th><th>Cuenta</th><th>Aporte</th><th>Estado actual</th></tr></thead><tbody>'+
+      funding.map(item=>'<tr><td>'+fmtShort(item.week)+'</td><td>'+escapeHtmlV3(item.name)+'</td><td>'+money(item.added)+'</td><td>'+item.status+'</td></tr>').join('')+
+      '</tbody></table></div>' : '');
+  $('collectionsActivityRead').onclick=()=>{
+    localStorage.setItem(COLLECTIONS_REVIEWED_KEY,String(movements[0].registered));
+    card.hidden=true;
+  };
+}
 
 let movementHistoryLimit = 10;
 function movementHistoryRows(entity = 'PERSONAL') {
