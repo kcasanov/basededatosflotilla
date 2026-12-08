@@ -181,11 +181,16 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 <div class="headerActions"><button id="configButton" data-admin-only class="configButton" type="button">⚙️ Configuración</button><button id="themeToggle" class="themeToggle">🌙 Modo oscuro</button><button id="logoutButton" class="configButton" type="button">Cerrar sesión</button></div>
 </div></div></header>
 <div class="nav">
-<button class="dark navbtn" data-v="resumen" data-admin-only>Resumen</button><button class="light navbtn" data-v="semana">Semana actual</button><button class="light navbtn" data-v="uber" data-admin-only>Uber / Plan de pagos</button>
+<button class="dark navbtn" data-v="resumen" data-admin-only>Resumen</button><button class="light navbtn" data-v="semana">Semana actual</button><button class="light navbtn" data-v="uber">Uber / Plan de pagos</button>
 <button class="light navbtn" data-v="historial">Historial</button><button class="light navbtn" data-v="vehiculos" data-admin-only>Vehículos</button><button class="light navbtn" data-v="nuevo" data-admin-only>Nuevo vehículo</button>
 <button class="light navbtn" data-v="gastos" data-admin-only>Gastos y prioridades</button><button class="light navbtn" data-v="proyecciones" data-admin-only>Proyecciones</button>
 </div>
 <div class="wrap">
+
+<section id="collectionsActivity" class="card" data-admin-only hidden aria-labelledby="collectionsActivityTitle">
+  <div class="sectionHead"><h2 id="collectionsActivityTitle">Abonos nuevos de Cobros</h2><button id="collectionsActivityRead" type="button" class="light">Marcar como revisado</button></div>
+  <div id="collectionsActivityBody"></div>
+</section>
 
 <section id="historial" class="view"><div class="card"><h2>Historial de abonos</h2><div class="table"><table class="historyTable"><thead><tr><th>Vehículo</th><th>Fecha de actualización</th><th>Fecha de cuota pagada</th><th>Monto pagado</th><th>Acción</th></tr></thead><tbody id="movementHistory"></tbody></table></div><button id="moreMovements" class="light" style="margin-top:12px">Cargar 10 más</button></div></section>
 <section id="resumen" data-admin-only class="view active">
@@ -294,7 +299,7 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </div>
 </section>
 
-<section id="uber" data-admin-only class="view">
+<section id="uber" class="view">
   <div class="card">
     <div class="sectionHead"><div><h2>Uber / Plan de pagos</h2><div class="status">Centro de control semanal. Los pagos se sincronizan con Semana actual y el plan visible a clientes.</div></div><button class="light" onclick="loadPlanDashboardV3(true)">Actualizar</button></div>
     <div class="note">Uber muestra el cuadro del plan y permite cargar el screenshot semanal. Uso personal permanece compacto para evitar ruido.</div>
@@ -529,8 +534,8 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
 </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-<script src="./app.js?v=15"></script>
-<script src="./app-v3.js?v=22"></script>
+<script src="./app.js?v=16"></script>
+<script src="./app-v3.js?v=23"></script>
 <script src="./expenses.js?v=7"></script>
-<script src="./business.js?v=10"></script>
+<script src="./business.js?v=11"></script>
 </div></body></html>

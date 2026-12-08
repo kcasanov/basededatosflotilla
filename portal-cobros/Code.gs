@@ -1,6 +1,6 @@
 const FLOTILLA_BACKEND_URL_ = 'https://script.google.com/macros/s/AKfycby5hk0KM34Ts8VNhX9uF5cAbNhzL6ygQLIUJBcM3aPXuQSnXWuNWH1mIA3L5QnW5tea/exec';
 const PORTAL_ACTIONS_ = new Set([
-  'bootstrap','getPlanDashboard','getQuotaEdit','markPayment','unmarkPayment','reverseUberWeek','editVehicleQuota',
+  'bootstrap','getPlanDashboard','getQuotaEdit','markPayment','unmarkPayment','saveUberWeek','reverseUberWeek','editVehicleQuota',
   'validateSession','logout'
 ]);
 

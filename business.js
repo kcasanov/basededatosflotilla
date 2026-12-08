@@ -345,7 +345,7 @@ function applyScopeV4(scope) {
   }
   flotillaPreferences().setItem('flotilla_scope',scope);
   if($('scopeSelector'))$('scopeSelector').value=scope;
-  if($('appSubtitle'))$('appSubtitle').textContent=isCollectionsRole()?'Cobros · Tiffany':scope==='CATA'?'Administración Cata · V5':scope==='NEGOCIO'?'Administración negocio · V5':'Administración personal · V5';
+  if($('appSubtitle'))$('appSubtitle').textContent=isCollectionsRole()?'Cobros':scope==='CATA'?'Administración Cata · V5':scope==='NEGOCIO'?'Administración negocio · V5':'Administración personal · V5';
   if(nav)nav.style.display=managed?'none':'flex';
   if(bizNav)bizNav.style.display=managed?'flex':'none';
   document.querySelectorAll('#appShell .view').forEach(function(v){if(managed)v.classList.remove('active');});
