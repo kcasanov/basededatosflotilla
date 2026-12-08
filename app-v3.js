@@ -34,6 +34,7 @@ function openPaymentRowsV3(vehicleId) {
     dash.legacyPending.forEach(p => {
       const date = normalizeSheetDate(p.date); if (!date) return;
       const key = paymentKey(vehicleId, date), st = getPaymentState(vehicleId, date), amount = Number(p.quota ?? v.weekly ?? 0);
+      if (map.has(key)) return;
       map.set(key, {
         planId:key, vehicleId, vehicle:v.name, date, visualDate:date, amount,
         received:Number(st.received || 0), realDate:st.realDate || '', status:st.status || 'Pendiente',
@@ -67,6 +68,7 @@ getLateRows = function () {
       const scheduledWeek = operationalTuesday(parseDate(date));
       if (scheduledWeek >= cutoff) return;
       const key = paymentKey(v.id, date), st = getPaymentState(v.id, date);
+      if (map.has(key)) return;
       const amount = Number(p.quota ?? v.weekly ?? 0), missing = Math.max(0, amount - Number(st.received || 0));
       if (missing <= .5) return;
       const weeksLate = (cutoff - scheduledWeek) / 604800000;
@@ -99,7 +101,7 @@ renderWeek = function () {
     return `<tr>
       <td><span class="statuspill ${s.paid ? 'ok' : s.partial ? 'partial' : 'pending'}">${label}</span></td>
       <td>${escapeHtmlV3(r.vehicle)}${r.merged ? ' <span class="statuspill pending">fecha especial</span>' : ''}</td>
-      <td>${fmtShort(r.date)}</td><td>${money(r.amount)}</td><td>${money(r.received)}</td><td><b>${money(s.pending)}</b></td><td>${fmtShort(r.realDate)}</td>
+      <td>${fmtShort(r.date)}${r.week ? '<br><span class="miniNote">Semana '+r.week+'</span>' : ''}</td><td>${money(r.amount)}</td><td>${money(r.received)}</td><td><b>${money(s.pending)}</b></td><td>${fmtShort(r.realDate)}</td>
       <td><div class="rowActions"><button class="dark miniBtn" ${r.historicalApplied ? 'disabled' : ''} onclick="openPaymentV3('${encodeURIComponent(r.key)}')">${r.historicalApplied ? 'Aplicado en plan' : s.paid ? 'Ver pagos' : 'Abonar'}</button>${quotaEditButtonV5(r)}${undoLastPaymentButtonV5(r)}${canOpenUberV3(r.vehicleId) ? `<button class="light miniBtn" onclick="openUberFromWeekV3('${r.vehicleId}')">Ver Uber</button>` : ''}</div></td>
     </tr>`;
   }).join('') : '<tr><td colspan="8">No hay pagos programados para esta semana.</td></tr>';
@@ -566,7 +568,7 @@ function parseCRAmountV3(raw) {
   const n=Number(s); return Number.isFinite(n)?n:null;
 }
 function uberWeekNumberV3(v,date) {
-  const row=planPayments.find(p=>p.vehicleId===v.id&&p.date===date) || uberWeeksV3.find(p=>p.vehicleId===v.id&&p.date===date);
+  const row=(v.id==='s1' && dannyPlan.find(p=>p.date===date)) || planPayments.find(p=>p.vehicleId===v.id&&p.date===date) || uberWeeksV3.find(p=>p.vehicleId===v.id&&p.date===date);
   if(row?.week)return row.week;
   const anchor=uberWeeksV3.filter(p=>p.vehicleId===v.id&&p.week).sort((a,b)=>b.date.localeCompare(a.date))[0];
   return anchor?anchor.week+Math.round((parseDate(date)-parseDate(anchor.date))/604800000):v.start?Math.floor((parseDate(date)-parseDate(v.start))/604800000)+1:'—';
