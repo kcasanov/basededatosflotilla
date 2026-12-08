@@ -159,6 +159,9 @@ function effectivePaymentState(ev) {
   if (ev.vehicleId === 'morning' && (ev.date >= MORNING_MANUAL_TRACKING_FROM || st.received > 0)) return st;
   if (ev.date >= isoDate(operationalTuesday()) || ev.source === 'quotaAdjustment') return st;
   if (typeof reversedMovements !== 'undefined' && reversedMovements.some(m => m.key === paymentKey(ev.vehicleId, ev.date))) return st;
+  if (ev.live && ev.legacyState) {
+    return /^PAGAD[AO]$/i.test(ev.legacyState.trim()) && ev.amount>0 ? {...st,status:'APLICADO',historicalApplied:true} : st;
+  }
   if (ev.vehicleId === 's1' && ev.legacyState) {
     return isPendingStatus(ev.legacyState) || ev.amount <= 0
       ? st : {...st,status:'APLICADO',historicalApplied:true};
@@ -291,7 +294,7 @@ async function loadProductionData() {
     capital: Number(p.Capital || 0),
     startBalance: Number(p.SaldoInicial || 0),
     endBalance: Number(p.SaldoFinal || 0),
-    status: String(p.EstadoPlan || '')
+    status: String(p.EstadoPlan || ''), live: p.PlanExterno === true
   })).filter(p => p.vehicleId && p.date) : [];
 
   dannyPlan = Array.isArray(r.dannyPlan) ? r.dannyPlan : [];
@@ -301,7 +304,7 @@ async function loadProductionData() {
     if (!vehicleId || !date) continue;
     if (!quotaAdjustments.has(vehicleId)) quotaAdjustments.set(vehicleId, new Map());
     quotaAdjustments.get(vehicleId).set(date, {
-      date, amount:Number(raw.CuotaTotal), iva:Number(raw.IVA), insurance:Number(raw.Seguro),
+      date, week:Number(raw.Semana)||0, amount:Number(raw.CuotaTotal), iva:Number(raw.IVA), insurance:Number(raw.Seguro),
       originalEnd:normalizeSheetDate(raw.FinOriginal), deferred:raw.Diferida === true || String(raw.Diferida).toUpperCase() === 'TRUE'
     });
   }
@@ -381,7 +384,7 @@ function baseScheduledEventsForVehicle(v, start, end) {
     const first = isoDate(start), last = isoDate(end);
     return dannyPlan.filter(row=>row.date>=first&&row.date<=last).map(row=>({
       planId:paymentKey(v.id,row.date), vehicleId:v.id, vehicle:v.name,
-      date:row.date, amount:row.amount, iva:row.amount*IVA_RATE,
+      date:row.date, week:row.week, amount:row.amount, iva:row.amount*IVA_RATE,
       insurance:row.deferred?0:WEEKLY_INSURANCE, source:'legacy', legacyState:row.state, deferred:row.deferred
     }));
   }
@@ -392,8 +395,10 @@ function baseScheduledEventsForVehicle(v, start, end) {
   if (plans.length || plansForVehicle(v.id).length) {
     return plans.map(p => ({
       planId: p.planId || paymentKey(v.id, p.date), vehicleId: v.id, vehicle: v.name,
-      date: p.date, amount: p.total || v.weekly, iva: p.iva || (p.total || v.weekly) * IVA_RATE,
-      insurance: p.insurance || WEEKLY_INSURANCE, source: 'plan'
+      date: p.date, week: p.week, amount: p.live ? p.total : p.total || v.weekly,
+      iva: p.live ? p.total * IVA_RATE : p.iva || (p.total || v.weekly) * IVA_RATE,
+      insurance: p.live && p.total === 0 ? 0 : p.insurance || WEEKLY_INSURANCE,
+      source: 'plan', live: p.live, legacyState: p.status
     }));
   }
   if (v.frequency === 'QUINCENAL_15_FIN_MES') return morningEventsBetween(v, start, end);
