@@ -348,7 +348,7 @@ function centralBuildWeekModel_(weekDate) {
   });
   var personalVehicleIds = {};
   vehicles.forEach(function(v) { personalVehicleIds[String(v.VehicleID || '')] = true; });
-  var plans = sheetObjects_(ss.getSheetByName('Plan_Pagos'));
+  var plans = plansWithExternalSchedule_(vehicles,sheetObjects_(ss.getSheetByName('Plan_Pagos')));
   var rows = centralScheduledRows_(vehicles, plans, weekDate, true, readQuotaAdjustments_(ss));
 
   rows.forEach(function(r) { r.received = sumReceived_(ss, r.vehicleId, r.date); });
@@ -724,9 +724,9 @@ function centralScheduledRows_(vehicles, plans, weekDate, includeDannyPlan, adju
         rows.push({
           vehicleId:vehicleId,
           date:date,
-          amount:num_(p.CuotaTotal || v.CuotaSemanal),
-          iva:num_(p.IVA || num_(p.CuotaTotal || v.CuotaSemanal) * 0.13),
-          insurance:num_(p.Seguro || centralDefaultInsurance_(v))
+          amount:num_(p.PlanExterno ? p.CuotaTotal : p.CuotaTotal || v.CuotaSemanal),
+          iva:num_(p.PlanExterno ? p.IVA : p.IVA || num_(p.CuotaTotal || v.CuotaSemanal) * 0.13),
+          insurance:num_(p.PlanExterno ? p.Seguro : p.Seguro || centralDefaultInsurance_(v))
         });
       });
       return;
@@ -1037,7 +1037,7 @@ function managedGlobalSync_(main, entity, weeks, settings) {
     if (cash.included && !statesByWeek.has(allocation.weekDate)) pending.add(allocation.weekDate);
   });
 
-  const plans = pending.size ? sheetObjects_(main.getSheetByName('Plan_Pagos')) : [];
+  const plans = pending.size ? plansWithExternalSchedule_(activeVehicles,sheetObjects_(main.getSheetByName('Plan_Pagos'))) : [];
   const adjustments = pending.size ? readQuotaAdjustments_(main) : [];
   const errors = new Set();
   pending.forEach(week => {
