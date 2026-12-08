@@ -282,8 +282,13 @@ function bizProjectMonth(y,m,extraCars,extraWeekly) {
   let fixed=0;
   managedExpenseConfigV5().forEach(function(e){
     if(e.type==='remainder'||e.type==='automatic')return;
-    const mid=isoDate(new Date(Date.UTC(y,m,15))); if(!dateInRange(mid,e.from,e.to))return;
-    fixed+=e.periodicity==='MENSUAL'?Number(e.amount||0):Number(e.amount||0)*tuesdays.length;
+    const amount=Number(e.amount||0);
+    if(e.periodicity==='MENSUAL'){
+      const mid=isoDate(new Date(Date.UTC(y,m,15)));
+      if(dateInRange(mid,e.from,e.to))fixed+=amount;
+      return;
+    }
+    fixed+=amount*tuesdays.filter(tuesday=>dateInRange(isoDate(tuesday),e.from,e.to)).length;
   });
   const expenses=iva+fixed,net=income-expenses,extraPayments=tuesdays.length*extraCars,extraIncome=extraPayments*extraWeekly,extraNet=extraIncome-extraIncome*IVA_RATE-extraPayments*WEEKLY_INSURANCE;
   return {income:income,expenses:expenses,net:net,scenarioNet:net+extraNet,extraNet:extraNet,tuesdays:tuesdays.length};
