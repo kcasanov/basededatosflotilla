@@ -477,7 +477,7 @@ function bootstrap_(body, actor, session) {
 function collectionExpectedPayment_(book, vehicle, date) {
   const plans=sheetObjects_(book.getSheetByName('Plan_Pagos')).filter(row=>String(row.VehicleID)===String(vehicle.VehicleID));
   if (date<operationalTuesday_() && bool_(vehicle.PlanIntegracionActiva) && vehicle.PlanSheetTab) {
-    const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
+    const tab=externalPlanSheet_(vehicle);
     const pending=legacyObligationsTo_(tab,date).find(row=>row.date===date && pendingStatus_(row.state));
     if (pending?.hasAmount) return pending.amount;
   }
@@ -540,7 +540,7 @@ function markPayment_(body,device,session){
   if (collections && expected<=0) return {ok:false,message:'La fecha no corresponde a una cuota disponible para cobrar.'};
   if (adjusted && expected<=0) return {ok:false,message:'Esta cuota quedó en cero y el monto está diferido al final.'};
   if(date<operationalTuesday_()&&vehicle&&bool_(vehicle.PlanIntegracionActiva)&&!adjusted){
-    const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
+    const tab=externalPlanSheet_(vehicle);
     const obligation=legacyObligationsTo_(tab,date).find(r=>r.date===date);
     if(tab&&(!obligation||!pendingStatus_(obligation.state)))return{ok:false,message:'Esta cuota histórica no está pendiente en el plan.'};
   }
@@ -638,6 +638,16 @@ function planSpreadsheetId_(){
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()),sh=ss.getSheetByName('Config'),rows=sheetObjects_(sh),match=rows.find(r=>String(r.Clave)==='PLAN_PAGOS_SPREADSHEET_ID');
   return match&&match.Valor?String(match.Valor):PLAN_PAGOS_FALLBACK_ID;
 }
+function externalPlanSheet_(vehicle, books) {
+  const tab=String(vehicle && vehicle.PlanSheetTab || '').trim();
+  if (!tab) return null;
+  // All test operations use the isolated plan workbook, even when production vehicles have a source override.
+  const override=isTestMode_() ? '' : String(vehicle.PlanSpreadsheetID || '').trim();
+  if (!books) return SpreadsheetApp.openById(override || planSpreadsheetId_()).getSheetByName(tab);
+  if (!books.has(override)) books.set(override,SpreadsheetApp.openById(override || planSpreadsheetId_()));
+  return books.get(override).getSheetByName(tab);
+}
+
 function vehicleObjectById_(vehicleId){
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()),rows=sheetObjects_(ss.getSheetByName('Vehiculos')); return rows.find(r=>String(r.VehicleID)===String(vehicleId))||null;
 }
@@ -1031,7 +1041,7 @@ function quotaEditContext_(body) {
   const oldTail=records.filter(row=>bool_(row.Diferida)).map(row=>({date:ymd_(row.FechaProgramada),week:num_(row.Semana),amount:num_(row.CuotaTotal)}))
     .sort((a,b)=>a.date.localeCompare(b.date));
   const external=bool_(vehicle.PlanIntegracionActiva)&&vehicle.PlanSheetTab
-    ? SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab)) : null;
+    ? externalPlanSheet_(vehicle) : null;
   const layout=legacyQuotaLayout_(external);
   if (external && !layout) throw new Error('No se reconoció el formato del plan de '+vehicle.Nombre+'.');
   const externalRows=legacyQuotaRows_(external,layout).filter(row=>row.hasAmount);
@@ -1238,12 +1248,12 @@ function pendingDueObligations_(rows,todayIso){
 function getPlanDashboard_(body, actor, session){
   const collections=session?.role==='collections';
   const main=SpreadsheetApp.openById(mainSpreadsheetId_()),vehicles=sheetObjects_(main.getSheetByName('Vehiculos')).filter(v=>String(v.OperacionEstado||'ACTIVO').toUpperCase()==='ACTIVO');
-  const legacy=SpreadsheetApp.openById(planSpreadsheetId_()),todayIso=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd'),cards=[];
+  const books=new Map(),todayIso=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd'),cards=[];
   vehicles.forEach(v=>{
     const tab=String(v.PlanSheetTab||''),integration=bool_(v.PlanIntegracionActiva);
     const card={vehicleId:String(v.VehicleID||''),name:String(v.Nombre||''),plate:String(v.Placa||''),driver:String(v.Chofer||''),type:String(v.TipoCobro||''),planSheetTab:tab,integrationActive:integration,summary:[],legacyPending:[]};
     if(tab&&integration){
-      const sh=legacy.getSheetByName(tab);
+      const sh=externalPlanSheet_(v,books);
       if(sh){
         if (!collections) card.summary=sh.getRange(1,1,6,2).getDisplayValues();
         const rows=legacyObligationsTo_(sh,todayIso);
@@ -1264,7 +1274,7 @@ function saveUberWeek_(body,device,session){
   const vehicle=vehicleObjectById_(vehicleId);
   if(!vehicle || String(vehicle.TipoCobro).toUpperCase()!=='UBER')return{ok:false,message:'Vehículo Uber requerido.'};
   if(collections && !collectionUberVehicle_(vehicle))return{ok:false,message:'Seleccioná un vehículo activo de Uber con un plan integrado.'};
-  const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab||''));
+  const tab=externalPlanSheet_(vehicle);
   if(!tab || !legacyObligationsTo_(tab,date).some(r=>r.date===date))return{ok:false,message:'No hay cuota del plan para esa fecha.'};
   for(const key of ['gananciasTotales','devolucionesGastos','ajustesAnteriores','efectivoChofer'])if(!Number.isFinite(Number(body[key])))return{ok:false,message:'Monto inválido: '+key};
   if(date>operationalTuesday_())return{ok:false,message:'No se puede registrar una semana futura.'};
@@ -1332,7 +1342,7 @@ function saveUberWeekCore_(body,device,originalPayments,collections,collectionSo
   const vehicle=vehicleObjectById_(vehicleId); if(!vehicle)return{ok:false,message:'Vehículo no encontrado.'};
   if(String(vehicle.TipoCobro||'').toUpperCase()!=='UBER')return{ok:false,message:'Este vehículo no está configurado como Uber.'};
   const tab=String(vehicle.PlanSheetTab||''); if(!tab)return{ok:false,message:'Falta configurar la pestaña de Plan de pagos.'};
-  const main=SpreadsheetApp.openById(mainSpreadsheetId_()),legacy=SpreadsheetApp.openById(planSpreadsheetId_()),legacySh=legacy.getSheetByName(tab); if(!legacySh)return{ok:false,message:'No existe la pestaña '+tab+' en Plan de pagos.'};
+  const main=SpreadsheetApp.openById(mainSpreadsheetId_()),legacySh=externalPlanSheet_(vehicle); if(!legacySh)return{ok:false,message:'No existe la pestaña '+tab+' en Plan de pagos.'};
   const gains=num_(body.gananciasTotales),returns=num_(body.devolucionesGastos),adjust=num_(body.ajustesAnteriores),cash=Math.abs(num_(body.efectivoChofer));
 
   const uberId='uber_'+vehicleId+'_'+targetDate;
@@ -1421,7 +1431,7 @@ function reverseUberWeek_(body, device) {
   if (allocations.some(row=>String(row.VehicleID)!==vehicleId || String(row.Origen).toUpperCase()!=='UBER')) {
     return {ok:false,message:'La liquidación contiene movimientos que requieren revisión.'};
   }
-  const tab = SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
+  const tab = externalPlanSheet_(vehicle);
   if (!tab || tab.getLastRow()<9) return {ok:false,message:'No se encontró la pestaña del plan de pagos.'};
   const layout=legacyQuotaLayout_(tab);
   const stateColumn=layout ? layout.state+1 : 0;
@@ -1531,7 +1541,7 @@ function syncLegacyStatusForPayment_(vehicleId,date,expected){
   try{
     const vehicle=vehicleObjectById_(vehicleId); if(!vehicle||!bool_(vehicle.PlanIntegracionActiva)||!vehicle.PlanSheetTab)return;
     const main=SpreadsheetApp.openById(mainSpreadsheetId_()),received=sumReceived_(main,vehicleId,ymd_(date));
-    const legacy=SpreadsheetApp.openById(planSpreadsheetId_()),sh=legacy.getSheetByName(String(vehicle.PlanSheetTab)); if(!sh)return;
+    const sh=externalPlanSheet_(vehicle); if(!sh)return;
     const dannyQuota = vehicleId===DANNY_VEHICLE_ID_ ? legacyObligationsTo_(sh,ymd_(date)).find(r=>r.date===ymd_(date)) : null;
     const adjusted=readQuotaAdjustments_(main).find(row=>String(row.VehicleID)===vehicleId&&ymd_(row.FechaProgramada)===ymd_(date));
     const need=adjusted ? num_(adjusted.CuotaTotal) : dannyQuota?.hasAmount ? dannyQuota.amount : expected>0?expected:num_(vehicle.CuotaSemanal);
@@ -1627,9 +1637,9 @@ function operationalTuesday_(){
 function pendingPlanCards_(){
   // Return the authoritative pending list with bootstrap; a missing external source
   // must fail the fresh read rather than silently manufacture historical debt.
-  const legacy=SpreadsheetApp.openById(planSpreadsheetId_()),ss=SpreadsheetApp.openById(mainSpreadsheetId_());
+  const books=new Map(),ss=SpreadsheetApp.openById(mainSpreadsheetId_());
   return sheetObjects_(ss.getSheetByName('Vehiculos')).map(v=>{
-    const active=bool_(v.PlanIntegracionActiva),tab=String(v.PlanSheetTab||''),sh=active&&tab?legacy.getSheetByName(tab):null;
+    const active=bool_(v.PlanIntegracionActiva),sh=active?externalPlanSheet_(v,books):null;
     if(active&&!sh)throw new Error('No se pudo leer el plan de '+String(v.Nombre||v.VehicleID));
     return {vehicleId:String(v.VehicleID),integrationActive:active,legacyPending:sh?legacyObligationsTo_(sh,'9999-12-31').filter(r=>pendingStatus_(r.state)).map(r=>({date:r.date,week:r.week,quota:r.amount,state:r.state})):[]};
   });
@@ -1646,7 +1656,7 @@ function closeUberWeeks_(main,vehicleId,affectedDates){
     const date=ymd_(values[i][4]);
     if(affectedDates&&!affectedDates.has(date))continue;
     const quota=num_(values[i][11]),received=sumReceived_(main,vehicleId,date);
-    const vehicle=vehicleObjectById_(vehicleId),tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
+    const vehicle=vehicleObjectById_(vehicleId),tab=externalPlanSheet_(vehicle);
     const plan=legacyObligationsTo_(tab,date).find(r=>r.date===date);
     const state=(plan&&!pendingStatus_(plan.state))||received>=quota-PAYMENT_TOLERANCE_CRC_?'PAGADA':date<operationalTuesday_()?'CERRADA_PENDIENTE':'PENDIENTE';
     sh.getRange(i+1,stateIdx+1).setValue(state);
