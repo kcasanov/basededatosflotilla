@@ -23,13 +23,20 @@ function collectionsPortalRequest(body) {
   }
   const email=String(Session.getActiveUser().getEmail()||'').trim().toLowerCase();
   const effective=String(Session.getEffectiveUser().getEmail()||'').trim().toLowerCase();
-  if (!email || effective!==email) {
+  const properties=PropertiesService.getScriptProperties();
+  const workspaceOwner=String(properties.getProperty('FLOTILLA_COBROS_WORKSPACE_OWNER')||'').trim().toLowerCase();
+  const workspaceDomain=workspaceOwner.split('@')[1];
+  // An internal Workspace deployment runs as its deployer; the active user remains the authenticated visitor.
+  const identityMatches=workspaceOwner
+    ? !!workspaceDomain && effective===workspaceOwner && email.endsWith('@'+workspaceDomain)
+    : effective===email;
+  if (!email || !identityMatches) {
     return JSON.stringify({ok:false,authRequired:true,message:'Abrí el portal con tu cuenta de Google autorizada.'});
   }
   if (!login && !String(body.sessionToken||'').startsWith('tc_')) {
     return JSON.stringify({ok:false,authRequired:true,message:'Ingresá con tu cuenta de Google.'});
   }
-  const key=String(PropertiesService.getScriptProperties().getProperty('FLOTILLA_COBROS_GOOGLE_SHARED_KEY')||'');
+  const key=String(properties.getProperty('FLOTILLA_COBROS_GOOGLE_SHARED_KEY')||'');
   if (!/^[0-9a-f]{64}$/.test(key)) throw new Error('El acceso con Google todavía requiere configuración.');
   const browserDevice=String(body.deviceId||'').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,100);
   if (!browserDevice) return JSON.stringify({ok:false,message:'Recargá el portal para iniciar sesión.'});
