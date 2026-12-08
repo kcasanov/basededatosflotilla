@@ -18,7 +18,7 @@ const SESSION_KEY = 'flotilla_session';
 const COLLECTIONS_LOGOUT_KEY = 'flotilla_collections_signed_out';
 const SESSION_SNAPSHOT_KEY = 'flotilla_bootstrap_snapshot_v34';
 let sessionRole = '';
-const collectionViews = new Set(['semana','historial']);
+const collectionViews = new Set(['semana','historial','uber']);
 function isCollectionsRole() { return sessionRole === 'collections'; }
 function isCollectionsPortal() { return document.body.dataset.collectionsPortal === 'true'; }
 function flotillaPreferences() { return isCollectionsPortal() ? sessionStorage : localStorage; }
