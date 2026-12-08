@@ -12,7 +12,7 @@ const COLLECTION_GOOGLE_BRIDGE_PROPERTY_ = 'FLOTILLA_COBROS_GOOGLE_SHARED_KEY';
 const COLLECTION_GOOGLE_PROOF_MS_ = 60000;
 const COLLECTION_USERNAME_ = 'tiffany';
 const COLLECTION_ACTIONS_ = new Set([
-  'bootstrap','getPlanDashboard','getQuotaEdit','markPayment','unmarkPayment','reverseUberWeek','editVehicleQuota'
+  'bootstrap','getPlanDashboard','getQuotaEdit','markPayment','unmarkPayment','saveUberWeek','reverseUberWeek','editVehicleQuota'
 ]);
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const TZ = 'America/Costa_Rica';
@@ -394,29 +394,79 @@ function collectionReversal_(row) {
 function collectionResponse_(action,result) {
   if (['bootstrap','getPlanDashboard','getQuotaEdit'].includes(action)) return result;
   const publicResult=selectFields_(result,['ok','message','notFound','alreadyReversed','pagoId','amountApplied','totalReceived','pending',
-    'status','uberSemanaId','amount','deferred','dueDate','tailCount','lastDueDate','uberReleased']);
+    'status','uberSemanaId','amount','deferred','dueDate','tailCount','lastDueDate','uberReleased',
+    'rawAvailable','carryIn','targetPending','unapplied']);
   if (Array.isArray(result.reversals)) publicResult.reversals=result.reversals.map(collectionReversal_);
   return publicResult;
+}
+
+function collectionUberVehicle_(vehicle) {
+  return vehicle && String(vehicle.TipoCobro||'').toUpperCase()==='UBER' &&
+    String(vehicle.OperacionEstado||'ACTIVO').toUpperCase()==='ACTIVO' &&
+    String(vehicle.Estado||'ACTIVO').toUpperCase()!=='INACTIVO' && bool_(vehicle.PlanIntegracionActiva);
+}
+
+function collectionPaymentSources_(history) {
+  const sources=new Map();
+  for (const row of history) {
+    const [ ,timestamp,entity,reference,action,detail,actor]=row;
+    if (action!=='ADD_PAYMENT' && action!=='SAVE_WEEK' && action!=='ADJUST_WEEK_QUOTA') continue;
+    let payload;
+    try { payload=JSON.parse(detail); } catch (_) { continue; }
+    if (!payload) continue;
+    if (action==='ADJUST_WEEK_QUOTA') {
+      const previous=sources.get(String(payload.previousPaymentId||''));
+      if (previous && payload.paymentId) sources.set(String(payload.paymentId),previous);
+      continue;
+    }
+    const wasCollections=payload.collections===true ||
+      (action==='ADD_PAYMENT' && entity==='PAGO' && actor==='Tiffany');
+    const date=new Date(timestamp);
+    if (!Number.isFinite(date.getTime())) continue;
+    const registeredAt=date.toISOString();
+    if (action==='ADD_PAYMENT' && wasCollections) {
+      sources.set(String(reference),{actor:String(actor),registeredAt});
+    }
+    if (action==='SAVE_WEEK' && Array.isArray(payload.allocations)) {
+      payload.allocations.forEach(allocation=>{
+        const source=allocation.collectionSource || (wasCollections ? {actor:String(actor),registeredAt} : null);
+        if (allocation.pagoId && source) sources.set(String(allocation.pagoId),source);
+      });
+    }
+  }
+  return sources;
 }
 
 function bootstrap_(body, actor, session) {
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()), collections=session?.role==='collections';
   let dannyPlan = null;
   try { dannyPlan = dannyPlanRows_().rows; } catch (error) { console.warn('Plan Danny: '+error.message); }
+  const history=ss.getSheetByName('Historial')?.getDataRange().getValues().slice(1)||[];
   const data={ok:true,role:collections?'collections':'admin',
-    capabilities:{editVehicleQuota:true,adjustDannyUberQuota:true,safeUber:!collections,reverseUberWeek:true,editDannyQuota:!collections&&!!dannyPlan?.length,
+    capabilities:{editVehicleQuota:true,adjustDannyUberQuota:true,safeUber:true,reverseUberWeek:true,editDannyQuota:!collections&&!!dannyPlan?.length,
       specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:!collections&&globalSyncReady_(),manageCollectionsAccess:!collections},
     dannyPlan,quotaAdjustments:readQuotaAdjustments_(ss),vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),
     accounts:collections?[]:sheetObjects_(ss.getSheetByName('Cuentas')),
     payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),
-    reversedPayments:reversedPayments_(ss),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
-  if (!collections) return data;
+    reversedPayments:reversedPayments_(ss,history),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
+  if (!collections) {
+    const sources=collectionPaymentSources_(history);
+    data.payments.forEach(payment=>{
+      const source=sources.get(String(payment.PagoID));
+      if (source) payment.collectionSource=source;
+    });
+    return data;
+  }
+  const uberIds=new Set(data.vehicles.filter(collectionUberVehicle_).map(v=>String(v.VehicleID)));
+  data.uberWeeks=data.uberWeeks.map(row=>uberIds.has(String(row.VehicleID)) ? selectFields_(row,[
+    'UberSemanaID','VehicleID','Semana','FechaProgramada','Cuota','Estado','GananciasTotales','DevolucionesGastos',
+    'AjustesAnteriores','SaldoArrastradoEntrada','ReembolsosTotal','EfectivoChofer','SaldoSemana','MontoDisponibleBruto'
+  ]) : selectFields_(row,['UberSemanaID','VehicleID','Semana','FechaProgramada','Cuota','Estado']));
   const fields={
     vehicles:['VehicleID','Nombre','Marca','Modelo','CuotaSemanal','FechaInicio','FechaFin','Estado','Frecuencia','CreatedAt','Entidad','TipoCobro','OperacionEstado','PlanIntegracionActiva'],
     plans:['PlanID','VehicleID','Semana','FechaProgramada','CuotaTotal','EstadoPlan'],
     payments:['PagoID','PlanID','VehicleID','FechaProgramada','FechaReal','MontoEsperado','MontoRecibido','Estado','CreatedAt','Origen','UberSemanaID'],
-    quotaAdjustments:['VehicleID','FechaProgramada','CuotaTotal','Diferida','FinOriginal'],
-    uberWeeks:['UberSemanaID','VehicleID','Semana','FechaProgramada','Cuota','Estado']
+    quotaAdjustments:['VehicleID','FechaProgramada','CuotaTotal','Diferida','FinOriginal']
   };
   Object.keys(fields).forEach(key=>data[key]=data[key].map(row=>selectFields_(row,fields[key])));
   data.dannyPlan=dannyPlan?.map(row=>selectFields_(row,['date','week','amount','state','deferred']))||[];
@@ -426,14 +476,14 @@ function bootstrap_(body, actor, session) {
 
 function collectionExpectedPayment_(book, vehicle, date) {
   const plans=sheetObjects_(book.getSheetByName('Plan_Pagos')).filter(row=>String(row.VehicleID)===String(vehicle.VehicleID));
-  const explicit=plans.find(row=>ymd_(row.FechaProgramada)===date);
-  if (explicit) return num_(explicit.CuotaTotal||vehicle.CuotaSemanal);
-  if (!plans.length && calendarQuotaDates_(vehicle).includes(date)) return num_(vehicle.CuotaSemanal);
   if (date<operationalTuesday_() && bool_(vehicle.PlanIntegracionActiva) && vehicle.PlanSheetTab) {
     const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
     const pending=legacyObligationsTo_(tab,date).find(row=>row.date===date && pendingStatus_(row.state));
     if (pending?.hasAmount) return pending.amount;
   }
+  const explicit=plans.find(row=>ymd_(row.FechaProgramada)===date);
+  if (explicit) return num_(explicit.CuotaTotal||vehicle.CuotaSemanal);
+  if (!plans.length && calendarQuotaDates_(vehicle).includes(date)) return num_(vehicle.CuotaSemanal);
   return 0;
 }
 
@@ -459,6 +509,24 @@ function markPayment_(body,device,session){
     body={...body,planId:vehicleId+'|'+date,fechaReal:Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd'),
       origen:'MANUAL',uberSemanaId:'',nota:/^\s*[=+@-]/.test(note)?"'"+note:note};
   }
+  const paymentId = String(body.pagoId || '').trim();
+  if (paymentId) {
+    const existing = sheetObjects_(sh).find(payment => String(payment.PagoID) === paymentId);
+    if (existing) {
+      if (String(existing.VehicleID) !== vehicleId || ymd_(existing.FechaProgramada) !== date) {
+        return {ok:false,message:'La referencia corresponde a otra cuota. Recargá antes de continuar.'};
+      }
+      const totalReceived = sumReceived_(ss, vehicleId, date);
+      const pending = Math.max(0, num_(existing.MontoEsperado) - totalReceived);
+      const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
+        [managedGlobalWeek_(existing)], managedGlobalRegisteredAt_(existing) || startedAt);
+      return {ok:true,pagoId:paymentId,amountApplied:num_(existing.MontoRecibido),totalReceived,
+        pending:pending > PAYMENT_TOLERANCE_CRC_ ? pending : 0,status:String(existing.Estado),globalDistribution};
+    }
+    if (reversedPayments_(ss).some(payment=>payment.pagoId===paymentId)) {
+      return {ok:false,message:'Este abono ya se reversó. Abrí la cuota para registrar otro.'};
+    }
+  }
   const adjusted = readQuotaAdjustments_(ss).find(row=>String(row.VehicleID)===vehicleId && ymd_(row.FechaProgramada)===date);
   if (adjusted) expected=num_(adjusted.CuotaTotal);
   const dannyQuota = vehicleId === DANNY_VEHICLE_ID_ && bool_(vehicle?.PlanIntegracionActiva)
@@ -470,21 +538,6 @@ function markPayment_(body,device,session){
   }
   if (collections && !adjusted && !dannyQuota) expected=collectionExpectedPayment_(ss,vehicle,date);
   if (collections && expected<=0) return {ok:false,message:'La fecha no corresponde a una cuota disponible para cobrar.'};
-  const paymentId = String(body.pagoId || '').trim();
-  if (paymentId) {
-    const existing = sheetObjects_(sh).find(payment => String(payment.PagoID) === paymentId);
-    if (existing) {
-      if (String(existing.VehicleID) !== vehicleId || ymd_(existing.FechaProgramada) !== date) {
-        return {ok:false,message:'La referencia corresponde a otra cuota. Recargá antes de continuar.'};
-      }
-      const totalReceived = sumReceived_(ss, vehicleId, date);
-      const pending = Math.max(0, expected - totalReceived);
-      const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
-        [managedGlobalWeek_(existing)], managedGlobalRegisteredAt_(existing) || startedAt);
-      return {ok:true,pagoId:paymentId,amountApplied:num_(existing.MontoRecibido),totalReceived,
-        pending:pending > PAYMENT_TOLERANCE_CRC_ ? pending : 0,status:String(existing.Estado),globalDistribution};
-    }
-  }
   if (adjusted && expected<=0) return {ok:false,message:'Esta cuota quedó en cero y el monto está diferido al final.'};
   if(date<operationalTuesday_()&&vehicle&&bool_(vehicle.PlanIntegracionActiva)&&!adjusted){
     const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab));
@@ -496,7 +549,7 @@ function markPayment_(body,device,session){
   const amount=expected>0?Math.min(requested,remaining):requested,now=new Date(),pagoId=paymentId||Utilities.getUuid(),after=already+amount,state=expected>0&&after>=expected-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL';
   sh.appendRow([pagoId,body.planId||'',vehicleId,date,body.fechaReal||Utilities.formatDate(now,TZ,'yyyy-MM-dd'),expected,amount,state,body.nota||'',now,now,body.origen||'MANUAL',body.uberSemanaId||'']);
   syncLegacyStatusForPayment_(vehicleId,date,expected);
-  log_('PAGO',pagoId,'ADD_PAYMENT',JSON.stringify({vehicleId:vehicleId,amount:amount,requested:requested,origin:body.origen||'MANUAL'}),device);
+  log_('PAGO',pagoId,'ADD_PAYMENT',JSON.stringify({vehicleId:vehicleId,amount:amount,requested:requested,origin:body.origen||'MANUAL',collections}),device);
   const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
     [managedGlobalWeek_({FechaProgramada:date, FechaReal:body.fechaReal, CreatedAt:now})], startedAt);
   return{ok:true,pagoId:pagoId,amountApplied:amount,totalReceived:after,pending:expected>0&&expected-after>PAYMENT_TOLERANCE_CRC_?Math.max(0,expected-after):0,status:state,globalDistribution};
@@ -1202,13 +1255,15 @@ function getPlanDashboard_(body, actor, session){
   return{ok:true,cards:cards};
 }
 
-function saveUberWeek_(body,device){
+function saveUberWeek_(body,device,session){
+  const collections=session?.role==='collections';
   const startedAt = Date.now();
   const main=SpreadsheetApp.openById(mainSpreadsheetId_()),vehicleId=String(body.vehicleId||''),date=ymd_(body.fechaProgramada);
   const later=sheetObjects_(main.getSheetByName('Uber_Semanas')).filter(r=>String(r.VehicleID)===vehicleId&&ymd_(r.FechaProgramada)>date).sort((a,b)=>ymd_(a.FechaProgramada).localeCompare(ymd_(b.FechaProgramada)));
   // Validate before removing any previous allocation.
   const vehicle=vehicleObjectById_(vehicleId);
   if(!vehicle || String(vehicle.TipoCobro).toUpperCase()!=='UBER')return{ok:false,message:'Vehículo Uber requerido.'};
+  if(collections && !collectionUberVehicle_(vehicle))return{ok:false,message:'Seleccioná un vehículo activo de Uber con un plan integrado.'};
   const tab=SpreadsheetApp.openById(planSpreadsheetId_()).getSheetByName(String(vehicle.PlanSheetTab||''));
   if(!tab || !legacyObligationsTo_(tab,date).some(r=>r.date===date))return{ok:false,message:'No hay cuota del plan para esa fecha.'};
   for(const key of ['gananciasTotales','devolucionesGastos','ajustesAnteriores','efectivoChofer'])if(!Number.isFinite(Number(body[key])))return{ok:false,message:'Monto inválido: '+key};
@@ -1216,10 +1271,31 @@ function saveUberWeek_(body,device){
   if(!bool_(vehicle.PlanIntegracionActiva))return{ok:false,message:'La integración del plan está deshabilitada para este vehículo.'};
   const entity = managedEntity_(vehicle);
   const runId = 'uber_'+vehicleId+'_'+date;
+  if (collections) {
+    const requestId=String(body.requestId||'');
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
+      return {ok:false,message:'Recargá el portal antes de actualizar Uber.'};
+    }
+    const ocr=String(body.ocrTexto||'').slice(0,15000);
+    body={...body,requestId,ocrTexto:/^\s*[=+@-]/.test(ocr)?"'"+ocr:ocr};
+  }
   const affectedRuns = new Set([runId, ...later.map(row => String(row.UberSemanaID))]);
   const affectedPayments = () => sheetObjects_(main.getSheetByName('Pagos_Reales'))
     .filter(p => affectedRuns.has(String(p.UberSemanaID)));
-  const originalPayments = entity ? affectedPayments() : [];
+  const originalPayments = affectedPayments();
+  const history=main.getSheetByName('Historial').getDataRange().getValues().slice(1);
+  if (collections) {
+    const last=history.slice().reverse().find(row=>row[3]===runId && row[4]==='SAVE_WEEK');
+    const prior=parseUberAudit_(last?.[5]);
+    const saved=prior?.requestId===body.requestId
+      ? sheetObjects_(main.getSheetByName('Uber_Semanas')).find(row=>row.UberSemanaID===runId) : null;
+    if (saved) {
+      const pending=Math.max(0,num_(saved.Cuota)-sumReceived_(main,vehicleId,date));
+      return {ok:true,uberSemanaId:runId,rawAvailable:num_(saved.MontoDisponibleBruto),
+        carryIn:num_(saved.SaldoArrastradoEntrada),targetPending:pending<=PAYMENT_TOLERANCE_CRC_?0:pending,unapplied:num_(prior.unapplied)};
+    }
+  }
+  const collectionSources=collectionPaymentSources_(history);
   const backups=['Pagos_Reales','Uber_Semanas','Historial'].map(name=>backupSheet_(main.getSheetByName(name)));
   const box=tab.getRange('B2:B5'),boxValues=box.getValues();
   const layout=legacyQuotaLayout_(tab);
@@ -1228,11 +1304,11 @@ function saveUberWeek_(body,device){
   const stateValues=stateRange?stateRange.getValues():null;
   try {
     later.slice().reverse().forEach(r=>removeUberRun_(main,String(r.UberSemanaID)));
-    const timingFor = id => originalPayments.find(p => String(p.UberSemanaID) === id);
-    const result=saveUberWeekCore_(body,device,timingFor(runId));
+    const paymentsFor = id => originalPayments.filter(p => String(p.UberSemanaID) === id);
+    const result=saveUberWeekCore_(body,device,paymentsFor(runId),collections,collectionSources);
     if(!result.ok)throw new Error(result.message);
     later.forEach(r=>{
-      const replay=saveUberWeekCore_({vehicleId:vehicleId,fechaProgramada:ymd_(r.FechaProgramada),gananciasTotales:r.GananciasTotales,devolucionesGastos:r.DevolucionesGastos,ajustesAnteriores:r.AjustesAnteriores,efectivoChofer:r.EfectivoChofer,ocrTexto:r.OCRTexto},device,timingFor(String(r.UberSemanaID)));
+      const replay=saveUberWeekCore_({vehicleId:vehicleId,fechaProgramada:ymd_(r.FechaProgramada),gananciasTotales:r.GananciasTotales,devolucionesGastos:r.DevolucionesGastos,ajustesAnteriores:r.AjustesAnteriores,efectivoChofer:r.EfectivoChofer,ocrTexto:r.OCRTexto},device,paymentsFor(String(r.UberSemanaID)),false,collectionSources);
       if(!replay.ok)throw new Error(replay.message);
     });
     closeUberWeeks_(main,vehicleId);
@@ -1246,7 +1322,12 @@ function saveUberWeek_(body,device){
     return{ok:false,message:'La corrección se canceló y se restauraron los datos: '+String(err.message||err)};
   }
 }
-function saveUberWeekCore_(body,device,originalPayment){
+function parseUberAudit_(detail) {
+  try { return JSON.parse(detail); } catch (_) { return null; }
+}
+
+function saveUberWeekCore_(body,device,originalPayments,collections,collectionSources){
+  const originalPayment=originalPayments[0];
   const vehicleId=String(body.vehicleId||''),targetDate=ymd_(body.fechaProgramada); if(!vehicleId||!targetDate)return{ok:false,message:'Vehículo y fecha programada son requeridos.'};
   const vehicle=vehicleObjectById_(vehicleId); if(!vehicle)return{ok:false,message:'Vehículo no encontrado.'};
   if(String(vehicle.TipoCobro||'').toUpperCase()!=='UBER')return{ok:false,message:'Este vehículo no está configurado como Uber.'};
@@ -1288,14 +1369,16 @@ function saveUberWeekCore_(body,device,originalPayment){
     const use=Math.min(missing,available); if(use<=0)return;
     const after=received+use,status=after>=num_(o.amount)-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL',pagoId=Utilities.getUuid();
     paymentSheet.appendRow([pagoId,o.planId||vehicleId+'|'+o.date,vehicleId,o.date,receivedDate,num_(o.amount),use,status,'Aplicado automáticamente desde Uber',createdAt,now,'UBER',uberId]);
-    allocations.push({date:o.date,week:o.week,amount:use,status:status}); available-=use;
+    const original=originalPayments.find(p=>ymd_(p.FechaProgramada)===o.date);
+    const collectionSource=collections ? null : collectionSources.get(String(original?.PagoID||''));
+    allocations.push({date:o.date,week:o.week,amount:use,status,pagoId,collectionSource}); available-=use;
   });
 
   // Cliente solo ve Pagado o Pendiente. Parcial permanece Pendiente.
   obligations.filter(o=>pendingStatus_(o.legacyState)||allocations.some(a=>a.date===o.date)).forEach(o=>syncLegacyStatusForPayment_(vehicleId,o.date,num_(o.amount)));
   const targetReceived=sumReceived_(main,vehicleId,targetDate),targetState=!pendingStatus_(target.legacyState)||targetReceived>=quota-PAYMENT_TOLERANCE_CRC_?'PAGADA':targetDate<operationalTuesday_()?'CERRADA_PENDIENTE':'PENDIENTE';
   upsertUberWeek_(main,[uberId,vehicleId,tab,week,targetDate,gains,returns,adjust,carryIn,reimbursements,cash,quota,saldoSemana,rawAvailable,targetState,String(body.ocrTexto||''),now,now]);
-  log_('UBER',uberId,'SAVE_WEEK',JSON.stringify({vehicleId:vehicleId,date:targetDate,rawAvailable:rawAvailable,carryIn:carryIn,allocations:allocations,unapplied:available}),device);
+  log_('UBER',uberId,'SAVE_WEEK',JSON.stringify({vehicleId:vehicleId,date:targetDate,rawAvailable:rawAvailable,carryIn:carryIn,allocations:allocations,unapplied:available,collections,requestId:collections?body.requestId:undefined}),device);
   return{ok:true,uberSemanaId:uberId,week:week,carryIn:carryIn,reimbursementsTotal:reimbursements,saldoSemana:saldoSemana,rawAvailable:rawAvailable,allocations:allocations,unapplied:available,targetReceived:targetReceived,targetPending:targetState==='PAGADA'||quota-targetReceived<=PAYMENT_TOLERANCE_CRC_?0:Math.max(0,quota-targetReceived),targetState:targetState};
 }
 function removeUberRun_(main,uberId,updatePlan=true){
@@ -1551,9 +1634,9 @@ function pendingPlanCards_(){
     return {vehicleId:String(v.VehicleID),integrationActive:active,legacyPending:sh?legacyObligationsTo_(sh,'9999-12-31').filter(r=>pendingStatus_(r.state)).map(r=>({date:r.date,week:r.week,quota:r.amount,state:r.state})):[]};
   });
 }
-function reversedPayments_(ss){
-  const sh=ss.getSheetByName('Historial');if(!sh)return[];
-  return sh.getDataRange().getValues().slice(1).filter(r=>String(r[4])==='DELETE_PAYMENT').map(r=>{try{return JSON.parse(r[5]);}catch(e){return null;}}).filter(r=>r&&r.key&&r.reversed);
+function reversedPayments_(ss, history){
+  const rows=history || ss.getSheetByName('Historial')?.getDataRange().getValues().slice(1) || [];
+  return rows.filter(r=>String(r[4])==='DELETE_PAYMENT').map(r=>{try{return JSON.parse(r[5]);}catch(e){return null;}}).filter(r=>r&&r.key&&r.reversed);
 }
 function closeUberWeeks_(main,vehicleId,affectedDates){
   const sh=main.getSheetByName('Uber_Semanas'),values=sh.getDataRange().getValues(),headers=values[0].map(String),stateIdx=headers.indexOf('Estado');
