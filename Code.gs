@@ -442,12 +442,13 @@ function bootstrap_(body, actor, session) {
   let dannyPlan = null;
   try { dannyPlan = dannyPlanRows_().rows; } catch (error) { console.warn('Plan Danny: '+error.message); }
   const history=ss.getSheetByName('Historial')?.getDataRange().getValues().slice(1)||[];
+  const vehicles=sheetObjects_(ss.getSheetByName('Vehiculos'));
   const data={ok:true,role:collections?'collections':'admin',
     capabilities:{editVehicleQuota:true,adjustDannyUberQuota:true,safeUber:true,reverseUberWeek:true,editDannyQuota:!collections&&!!dannyPlan?.length,
       specificManualReversal:true,centralSyncReady:false,globalAccountSyncReady:!collections&&globalSyncReady_(),manageCollectionsAccess:!collections},
-    dannyPlan,quotaAdjustments:readQuotaAdjustments_(ss),vehicles:sheetObjects_(ss.getSheetByName('Vehiculos')),
+    dannyPlan,quotaAdjustments:readQuotaAdjustments_(ss),vehicles,
     accounts:collections?[]:sheetObjects_(ss.getSheetByName('Cuentas')),
-    payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:sheetObjects_(ss.getSheetByName('Plan_Pagos')),
+    payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:plansWithExternalSchedule_(vehicles,sheetObjects_(ss.getSheetByName('Plan_Pagos'))),
     reversedPayments:reversedPayments_(ss,history),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
   if (!collections) {
     const sources=collectionPaymentSources_(history);
@@ -464,9 +465,9 @@ function bootstrap_(body, actor, session) {
   ]) : selectFields_(row,['UberSemanaID','VehicleID','Semana','FechaProgramada','Cuota','Estado']));
   const fields={
     vehicles:['VehicleID','Nombre','Marca','Modelo','CuotaSemanal','FechaInicio','FechaFin','Estado','Frecuencia','CreatedAt','Entidad','TipoCobro','OperacionEstado','PlanIntegracionActiva'],
-    plans:['PlanID','VehicleID','Semana','FechaProgramada','CuotaTotal','EstadoPlan'],
+    plans:['PlanID','VehicleID','Semana','FechaProgramada','CuotaTotal','EstadoPlan','PlanExterno'],
     payments:['PagoID','PlanID','VehicleID','FechaProgramada','FechaReal','MontoEsperado','MontoRecibido','Estado','CreatedAt','Origen','UberSemanaID'],
-    quotaAdjustments:['VehicleID','FechaProgramada','CuotaTotal','Diferida','FinOriginal']
+    quotaAdjustments:['VehicleID','FechaProgramada','Semana','CuotaTotal','Diferida','FinOriginal']
   };
   Object.keys(fields).forEach(key=>data[key]=data[key].map(row=>selectFields_(row,fields[key])));
   data.dannyPlan=dannyPlan?.map(row=>selectFields_(row,['date','week','amount','state','deferred']))||[];
@@ -476,13 +477,8 @@ function bootstrap_(body, actor, session) {
 
 function collectionExpectedPayment_(book, vehicle, date) {
   const plans=sheetObjects_(book.getSheetByName('Plan_Pagos')).filter(row=>String(row.VehicleID)===String(vehicle.VehicleID));
-  if (date<operationalTuesday_() && bool_(vehicle.PlanIntegracionActiva) && vehicle.PlanSheetTab) {
-    const tab=externalPlanSheet_(vehicle);
-    const pending=legacyObligationsTo_(tab,date).find(row=>row.date===date && pendingStatus_(row.state));
-    if (pending?.hasAmount) return pending.amount;
-  }
   const explicit=plans.find(row=>ymd_(row.FechaProgramada)===date);
-  if (explicit) return num_(explicit.CuotaTotal||vehicle.CuotaSemanal);
+  if (explicit) return num_(explicit.CuotaTotal ?? vehicle.CuotaSemanal);
   if (!plans.length && calendarQuotaDates_(vehicle).includes(date)) return num_(vehicle.CuotaSemanal);
   return 0;
 }
@@ -534,16 +530,28 @@ function markPayment_(body,device,session){
   if (vehicleId === DANNY_VEHICLE_ID_ && bool_(vehicle?.PlanIntegracionActiva)) {
     if (!dannyQuota) return {ok:false, message:'No encontré esta cuota en el plan de Danny.'};
     expected = dannyQuota.amount;
+    if (date<operationalTuesday_() && dannyQuota.state && !pendingStatus_(dannyQuota.state)) {
+      return {ok:false,message:'Esta cuota histórica no está pendiente en el plan.'};
+    }
     if (expected <= 0) return {ok:false, message:'Esta semana no tiene cobro. El monto está diferido al final.'};
   }
-  if (collections && !adjusted && !dannyQuota) expected=collectionExpectedPayment_(ss,vehicle,date);
-  if (collections && expected<=0) return {ok:false,message:'La fecha no corresponde a una cuota disponible para cobrar.'};
   if (adjusted && expected<=0) return {ok:false,message:'Esta cuota quedó en cero y el monto está diferido al final.'};
-  if(date<operationalTuesday_()&&vehicle&&bool_(vehicle.PlanIntegracionActiva)&&!adjusted){
-    const tab=externalPlanSheet_(vehicle);
-    const obligation=legacyObligationsTo_(tab,date).find(r=>r.date===date);
-    if(tab&&(!obligation||!pendingStatus_(obligation.state)))return{ok:false,message:'Esta cuota histórica no está pendiente en el plan.'};
+  if (!adjusted && !dannyQuota) {
+    const external=vehicle && bool_(vehicle.PlanIntegracionActiva) && externalPlanSheet_(vehicle);
+    if (external) {
+      const quota=legacyObligationsTo_(external,date).find(r=>r.date===date && r.hasAmount);
+      if (!quota || quota.amount<=0) return {ok:false,message:'Esta fecha no tiene una cuota abierta en el plan.'};
+      if (date<operationalTuesday_() && quota.state && !pendingStatus_(quota.state)) {
+        return {ok:false,message:'Esta cuota histórica no está pendiente en el plan.'};
+      }
+      const actual=Math.round(quota.amount*100)/100;
+      if (Math.abs(expected-actual)>.005) {
+        return {ok:false,message:'El monto del plan cambió. Recargá Flotilla para registrar el abono con la cuota actual.'};
+      }
+      expected=actual;
+    } else if (collections) expected=collectionExpectedPayment_(ss,vehicle,date);
   }
+  if (collections && expected<=0) return {ok:false,message:'La fecha no corresponde a una cuota disponible para cobrar.'};
   const already=sumReceived_(ss,vehicleId,date),remaining=expected>0?Math.max(0,expected-already):requested;
   if(expected>0&&remaining<=PAYMENT_TOLERANCE_CRC_)return{ok:false,message:'Esta cuota ya está completamente pagada.'};
   const amount=expected>0?Math.min(requested,remaining):requested,now=new Date(),pagoId=paymentId||Utilities.getUuid(),after=already+amount,state=expected>0&&after>=expected-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL';
@@ -1007,13 +1015,48 @@ function legacyQuotaRows_(sheet, layout) {
   if (!layout || sheet.getLastRow()<layout.start) return [];
   const {start,width,week,date,total,state}=layout;
   const values=sheet.getRange(start,1,sheet.getLastRow()-start+1,width).getValues();
-  return values.flatMap((row,i)=>{
+  const optionalStart=values.findIndex(row=>/^financiamiento opcional$/i.test(String(row[week]||'').trim()));
+  const schedule=optionalStart<0 ? values : values.slice(0,optionalStart);
+  return schedule.flatMap((row,i)=>{
     const due=ymd_(row[date]), weekNo=num_(row[week]), raw=row[total];
     if (!due || !weekNo) return [];
     const hasAmount=raw!=='' && raw!=null;
     return [{row:i+start,week:weekNo,date:due,amount:legacyMoney_(raw),hasAmount,
       state:String(row[state]||''),raw}];
   }).sort((a,b)=>a.date.localeCompare(b.date));
+}
+
+function plansWithExternalSchedule_(vehicles, savedPlans) {
+  const books=new Map(), linked=new Set(), live=[];
+  vehicles.forEach(vehicle=>{
+    const id=String(vehicle.VehicleID||'');
+    if (!id || id===DANNY_VEHICLE_ID_ || !bool_(vehicle.PlanIntegracionActiva) ||
+        String(vehicle.OperacionEstado||'ACTIVO').toUpperCase()!=='ACTIVO' ||
+        String(vehicle.Estado||'ACTIVO').toUpperCase()==='INACTIVO') return;
+    const sheet=externalPlanSheet_(vehicle,books);
+    const dates=new Set();
+    const rows=legacyQuotaRows_(sheet,legacyQuotaLayout_(sheet)).filter(row=>{
+      if (!row.hasAmount || dates.has(row.date)) return false;
+      dates.add(row.date);
+      return true;
+    });
+    if (!rows.length) {
+      console.warn('Plan de pagos sin cuotas disponibles para '+id+'.');
+      return;
+    }
+    linked.add(id);
+    const originals=new Map(savedPlans.filter(row=>String(row.VehicleID)===id)
+      .map(row=>[ymd_(row.FechaProgramada),row]));
+    rows.forEach(row=>{
+      const original=originals.get(row.date), amount=Math.round(row.amount*100)/100;
+      live.push({
+        ...original,PlanID:original?.PlanID||id+'|'+row.date,VehicleID:id,Semana:row.week,FechaProgramada:row.date,
+        CuotaTotal:amount,IVA:Math.round(amount*13)/100,Seguro:amount>0?5000:0,
+        EstadoPlan:row.state,PlanExterno:true
+      });
+    });
+  });
+  return savedPlans.filter(row=>!linked.has(String(row.VehicleID))).concat(live);
 }
 
 function quotaEditContext_(body) {
