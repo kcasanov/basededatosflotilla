@@ -7,6 +7,7 @@ const COLLECTION_SESSION_PREFIX_ = 'collection_session_';
 const COLLECTION_TOKEN_PREFIX_ = 'tc_';
 const COLLECTION_KEY_PROPERTY_ = 'FLOTILLA_TIFFANY_KEY_HASH';
 const COLLECTION_GOOGLE_EMAIL_PROPERTY_ = 'FLOTILLA_TIFFANY_GOOGLE_EMAIL';
+const COLLECTION_GOOGLE_TEST_EMAIL_PROPERTY_ = 'FLOTILLA_COBROS_TEST_GOOGLE_EMAIL';
 const COLLECTION_GOOGLE_BRIDGE_PROPERTY_ = 'FLOTILLA_COBROS_GOOGLE_SHARED_KEY';
 const COLLECTION_GOOGLE_PROOF_MS_ = 60000;
 const COLLECTION_USERNAME_ = 'tiffany';
@@ -44,7 +45,10 @@ function doPost(e) {
       case 'rotateCollectionsAccess': result = protected_(body, rotateCollectionsAccess_); break;
       case 'revokeCollectionsAccess': result = protected_(body, revokeCollectionsAccess_); break;
       case 'requestToken': result = requestToken_(body); break;
-      case 'validateSession': result = validateSession_(body); break;
+      case 'validateSession': {
+        const {ok,role}=validateSession_(body);
+        result={ok,role}; break;
+      }
       case 'logout': result = logout_(body); break;
       case 'bootstrap': result = protected_(body, bootstrap_); break;
       case 'markPayment': result = protected_(body, markPayment_); break;
@@ -202,7 +206,15 @@ function loginCollections_(body) {
 function collectionGoogleSettings_(properties) {
   const email=String(properties.getProperty(COLLECTION_GOOGLE_EMAIL_PROPERTY_)||'').trim().toLowerCase();
   const key=String(properties.getProperty(COLLECTION_GOOGLE_BRIDGE_PROPERTY_)||'');
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && /^[0-9a-f]{64}$/.test(key) ? {email,key} : null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^[0-9a-f]{64}$/.test(key)) return null;
+  const testEmail=String(properties.getProperty(COLLECTION_GOOGLE_TEST_EMAIL_PROPERTY_)||'').trim().toLowerCase();
+  return {email,key,testEmail};
+}
+
+function collectionGoogleActor_(settings,email) {
+  if (!settings || !email) return null;
+  if (settings.email===email) return 'Tiffany';
+  return settings.testEmail===email ? email : null;
 }
 
 function loginCollectionsGoogle_(body) {
@@ -214,7 +226,7 @@ function loginCollectionsGoogle_(body) {
       !/^[0-9a-f-]{36}$/i.test(nonce) || !/^[0-9a-f]{64}$/.test(signature) ||
       !/^google_[0-9a-f]{64}$/.test(device)) return denied;
   const properties=props_(), settings=collectionGoogleSettings_(properties);
-  if (!settings || settings.email!==email) return denied;
+  if (!collectionGoogleActor_(settings,email)) return denied;
   const material=JSON.stringify(['flotilla-cobros-google-v1',email,device,stamp,nonce]);
   const expected=Utilities.computeHmacSha256Signature(material,settings.key,Utilities.Charset.UTF_8)
     .map(byte=>('0'+(byte&255).toString(16)).slice(-2)).join('');
@@ -224,7 +236,8 @@ function loginCollectionsGoogle_(body) {
   if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Intentá ingresar nuevamente.'};
   try {
     const current=collectionGoogleSettings_(properties);
-    if (!current || current.email!==email || !secureEqual_(current.key,settings.key) ||
+    const actor=collectionGoogleActor_(current,email);
+    if (!actor || !secureEqual_(current.key,settings.key) ||
         Math.abs(Date.now()-stamp)>COLLECTION_GOOGLE_PROOF_MS_) return denied;
     const nonceKey='google_cobros_nonce_'+nonce;
     if (cache_().get(nonceKey)) return denied;
@@ -233,7 +246,7 @@ function loginCollectionsGoogle_(body) {
     sessionProperties_(properties).filter(item=>!sessionIsCurrent_(item.data,now))
       .forEach(item=>properties.deleteProperty(item.key));
     properties.setProperty(sessionKey_(session),JSON.stringify({device,createdAt:now,googleEmail:email,googleKeyHash:hash_(current.key)}));
-    log_('AUTH','Tiffany','COLLECTION_GOOGLE_LOGIN','Sesión de Cobros iniciada con Google','Tiffany');
+    log_('AUTH',actor,'COLLECTION_GOOGLE_LOGIN','Sesión de Cobros iniciada con Google',actor);
     return {ok:true,sessionToken:session,role:'collections'};
   } finally { lock.releaseLock(); }
 }
@@ -258,6 +271,7 @@ function revokeCollectionsAccess_(body, device) {
   const properties=props_();
   properties.deleteProperty(COLLECTION_KEY_PROPERTY_);
   properties.deleteProperty(COLLECTION_GOOGLE_EMAIL_PROPERTY_);
+  properties.deleteProperty(COLLECTION_GOOGLE_TEST_EMAIL_PROPERTY_);
   revokeCollectionSessions_(properties);
   log_('AUTH','Tiffany','COLLECTION_ACCESS_REVOKED','Acceso de cobros deshabilitado',device);
   return {ok:true,username:COLLECTION_USERNAME_,active:false};
@@ -306,9 +320,12 @@ function validateSession_(body) {
   if (key.startsWith(COLLECTION_SESSION_PREFIX_)) {
     const google=collectionGoogleSettings_(p);
     if (google) {
-      if (data.googleEmail!==google.email || !secureEqual_(data.googleKeyHash,hash_(google.key))) return {ok:false};
-    } else if (!secureEqual_(data.keyHash,p.getProperty(COLLECTION_KEY_PROPERTY_))) return {ok:false};
-    return {ok:true,role:'collections'};
+      const actor=collectionGoogleActor_(google,data.googleEmail);
+      if (!actor || !secureEqual_(data.googleKeyHash,hash_(google.key))) return {ok:false};
+      return {ok:true,role:'collections',actor};
+    }
+    if (!secureEqual_(data.keyHash,p.getProperty(COLLECTION_KEY_PROPERTY_))) return {ok:false};
+    return {ok:true,role:'collections',actor:'Tiffany'};
   }
   return {ok:true,role:'admin'};
 }
@@ -344,7 +361,7 @@ function protected_(body, handler) {
   if (!session.ok) return {ok:false,authRequired:true,message:'La sesión terminó. Ingresá nuevamente.'};
   const collections=session.role==='collections';
   if (collections && !COLLECTION_ACTIONS_.has(action)) return {ok:false,forbidden:true,message:'Acción reservada para administración.'};
-  const actor=collections ? 'Tiffany' : safeDevice_(body.deviceId);
+  const actor=collections ? session.actor : safeDevice_(body.deviceId);
   const invoke=()=>{
     try {
       const result=handler(body,actor,session);
