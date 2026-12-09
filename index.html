@@ -138,6 +138,28 @@ body.collections-only [data-admin-only]{display:none!important}
 body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{background:#0f0f10;color:#f5f5f5;border-color:#242424}body.dark .vehicleCardHead small{color:#aaa}body.dark .cardTotals b,body.dark .legacyRow b{color:#fff}body.dark .legacyBalance{background:#151515}body.dark .pendingWeekLine,body.dark .legacyRow,body.dark .vehicleCardBody,body.dark .movementRow{border-color:#242424}body.dark .uberForm{background:#111}
 @media(max-width:850px){.uberLayout{grid-template-columns:1fr}.pendingWeekLine{grid-template-columns:1fr auto}.pendingWeekLine button{grid-column:1/-1}.vehicleCardHead{align-items:flex-start}.uberInputGrid{grid-template-columns:1fr}}
 
+
+/* Estado de los cambios que se están guardando */
+.saveProgress{
+  width:min(340px,calc(100% - 32px));max-width:none;margin:auto;
+  box-sizing:border-box;border:1px solid #a78625;border-radius:20px;
+  background:#fff;color:#222;padding:26px 24px;text-align:center;
+  box-shadow:0 20px 68px #0005;
+}
+.saveProgress::backdrop{background:rgba(16,17,22,.62)}
+body.dark .saveProgress{background:#151515;color:#faf5e7}
+.saveProgress strong{display:block;margin:4px 0 6px;font-size:19px}
+.saveProgress p{margin:0;font-size:13px;color:inherit;opacity:.8;min-height:20px}
+.saveCradle{width:170px;height:79px;margin:0 auto 14px;display:flex;justify-content:center;align-items:flex-start;position:relative;color:#b79532}
+.saveCradle::before{content:"";position:absolute;top:0;width:146px;border-top:3px solid currentColor;border-radius:4px}
+.saveCradle i{display:block;width:20px;height:70px;position:relative;transform-origin:center top}
+.saveCradle i::before{content:"";height:54px;border-left:1px solid currentColor;position:absolute;top:1px;left:calc(50% - .5px)}
+.saveCradle i::after{content:"";position:absolute;bottom:0;left:0;width:20px;height:20px;border-radius:50%;background:radial-gradient(circle at 35% 25%,#fff0ae,#d0a73f 42%,#8f6b19 90%);box-shadow:0 3px 5px #0003}
+.saveProgress[open] .saveCradle i:first-child{animation:cradleLeft 1.4s ease-in-out infinite}
+.saveProgress[open] .saveCradle i:last-child{animation:cradleRight 1.4s ease-in-out infinite}
+@keyframes cradleLeft{0%,100%{transform:rotate(39deg)}25%,75%{transform:rotate(0)}}
+@keyframes cradleRight{25%,75%{transform:rotate(0)}50%{transform:rotate(-39deg)}}
+@media(prefers-reduced-motion:reduce){.saveProgress[open] .saveCradle i{animation:none!important}}
 </style>
 </head>
 <body class="auth-locked">
@@ -533,9 +555,15 @@ body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{backg
   </form>
 </dialog>
 
+
+<dialog id="saveProgress" class="saveProgress" aria-labelledby="saveProgressTitle" aria-describedby="saveProgressStep">
+  <div class="saveCradle" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+  <strong id="saveProgressTitle">Guardando cambios</strong>
+  <p id="saveProgressStep" role="status">Conectando con Google Sheets…</p>
+</dialog>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-<script src="./app.js?v=17"></script>
-<script src="./app-v3.js?v=24"></script>
-<script src="./expenses.js?v=7"></script>
-<script src="./business.js?v=13"></script>
+<script src="./app.js?v=18"></script>
+<script src="./app-v3.js?v=25"></script>
+<script src="./expenses.js?v=8"></script>
+<script src="./business.js?v=14"></script>
 </div></body></html>
