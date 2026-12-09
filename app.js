@@ -43,6 +43,7 @@ let pendingLatePayment = null;
 let expenseConfig = [];
 let businessExpenseConfig = [];
 let cataExpenseConfig = [];
+let cataEnvelopeChecks = new Map();
 let contractVehicles = [];
 let planPayments = [];
 let dannyPlan = [];
@@ -350,6 +351,7 @@ async function loadProductionData() {
   expenseConfig = mappedAccounts.filter(a => a.entity === 'PERSONAL');
   businessExpenseConfig = mappedAccounts.filter(a => a.entity === 'NEGOCIO');
   cataExpenseConfig = mappedAccounts.filter(a => a.entity === 'CATA');
+  cataEnvelopeChecks = new Map((r.cataEnvelopes || []).map(row => [row.week+'|'+row.accountId, row.cents]));
 
   planPayments = Array.isArray(r.plans) ? r.plans.map(p => ({
     planId: String(p.PlanID || ''),
