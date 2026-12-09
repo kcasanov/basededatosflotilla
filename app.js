@@ -181,6 +181,76 @@ function getDeviceId() {
   }
   return id;
 }
+function startSaveProgress(title = 'Guardando cambios') {
+  const dialog = $('saveProgress');
+  if (!dialog) return { step() {}, finish() {} };
+  $('saveProgressTitle').textContent = title;
+  const step = (text = 'Recargando datos y actualizando la vista…') => { $('saveProgressStep').textContent = text; };
+  step('Conectando con Google Sheets…');
+  if (!dialog.open) dialog.showModal();
+  return { step, finish() { if (dialog.open) dialog.close(); } };
+}
+
+async function saveAndRefresh(action, payload, title) {
+  const progress = startSaveProgress(title);
+  let saved = false;
+  try {
+    const response = await backend(action, payload);
+    if (!response?.ok) throw new Error(response?.message || 'No se pudo guardar el cambio.');
+    saved = true;
+    progress.step();
+    await loadProductionData();
+    renderAll();
+    return response;
+  } catch (error) {
+    if (saved) throw new Error('El cambio quedó guardado. Recargá Flotilla para ver los datos actualizados.');
+    throw error;
+  } finally {
+    progress.finish();
+  }
+}
+
+function bindExpenseOrdering(container, move) {
+  let source = null;
+  const rows = [...container.querySelectorAll('[data-order-id]')];
+  const clear = () => rows.forEach(row => row.classList.remove('dragOverLocal'));
+  rows.forEach(row => {
+    const handle = row.querySelector('[draggable="true"]');
+    if (handle) {
+      handle.ondragstart = event => {
+        source = row;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', row.dataset.orderId);
+      };
+      handle.ondragend = () => { source = null; clear(); };
+      handle.onkeydown = event => {
+        if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+        event.preventDefault();
+        const group = rows.filter(item => item.dataset.orderPriority === row.dataset.orderPriority);
+        const target = group[group.indexOf(row) + (event.key === 'ArrowUp' ? -1 : 1)];
+        if (!target) return;
+        const id = row.dataset.orderId;
+        move(id, target.dataset.orderId);
+        container.querySelector('[data-order-id="' + CSS.escape(id) + '"] [draggable="true"]')?.focus();
+      };
+    }
+    row.ondragover = event => {
+      if (!source || source === row || source.dataset.orderPriority !== row.dataset.orderPriority) return;
+      event.preventDefault();
+      row.classList.add('dragOverLocal');
+    };
+    row.ondragleave = () => row.classList.remove('dragOverLocal');
+    row.ondrop = event => {
+      if (!source || source === row || source.dataset.orderPriority !== row.dataset.orderPriority) return;
+      event.preventDefault();
+      const id = source.dataset.orderId;
+      source = null;
+      clear();
+      move(id, row.dataset.orderId);
+    };
+  });
+}
+
 async function backend(action, payload = {}) {
   if(action==='syncCentral')return {ok:true,disabled:true};
   if(action==='syncGlobalAccount' && (typeof backendCapabilities === 'undefined' || !backendCapabilities.globalAccountSyncReady))return {ok:true,disabled:true};
@@ -612,6 +682,7 @@ async function applyGlobalFundingAccount(cuentaId, account, tuesday = weekDate()
     renderWeek();
     return false;
   }
+  const progress = startSaveProgress('Actualizando el archivo global');
   try {
     const result = await backend('syncGlobalAccount', {
       sessionToken:sessionStorage.getItem(SESSION_KEY),
@@ -620,6 +691,10 @@ async function applyGlobalFundingAccount(cuentaId, account, tuesday = weekDate()
     if (!result.ok || result.disabled || (result.results || []).some(x => x.error)) {
       throw new Error(result.message || (result.results || []).find(x => x.error)?.error || 'No se pudo actualizar el archivo global.');
     }
+    progress.step();
+    await refreshGlobalFundingStatus(tuesday, true);
+    renderWeek();
+    progress.finish();
     const moved = Array.isArray(result.moved) ? result.moved : [];
     if (moved.length) {
       const detail = moved.map(x =>
@@ -636,16 +711,19 @@ async function applyGlobalFundingAccount(cuentaId, account, tuesday = weekDate()
     if (moved.length > 0 || (result.results || []).some(x => ['SIN_CAMBIOS','RECUPERADA'].includes(x.status))) {
       clearGlobalFundingPending(cuentaId, tuesday);
     }
-    await refreshGlobalFundingStatus(tuesday, true);
     if (hasGlobalFundingPending(tuesday)) ensureGlobalFundingPoller(); else stopGlobalFundingPoller();
     renderWeek();
     return moved.length > 0;
   } catch (error) {
-    alert(error.message || 'No se pudo actualizar el archivo global.');
+    progress.step();
     await refreshGlobalFundingStatus(tuesday, true);
     ensureGlobalFundingPoller();
     renderWeek();
+    progress.finish();
+    alert(error.message || 'No se pudo actualizar el archivo global.');
     return false;
+  } finally {
+    progress.finish();
   }
 }
 async function retryGlobalFunding(cuentaId) {
@@ -774,6 +852,7 @@ async function markWeekRowPaid(encodedKey) {
   const fundingWeek = paymentDistributionForMovement(row.date, realDate);
   const fundingTuesday = fundingWeek.week ? parseDate(fundingWeek.week) : operationalTuesday();
   const beforeCentral = centralFundingSnapshot(fundingTuesday);
+  const progress = startSaveProgress('Registrando el pago');
   try {
     const response = await backend('markPayment', {
       sessionToken, planId: row.planId || row.key, vehicleId: row.vehicleId,
@@ -781,22 +860,25 @@ async function markWeekRowPaid(encodedKey) {
       montoEsperado: row.amount, montoRecibido: row.amount, estado: 'PAGADO'
     });
     if (!response.ok) throw new Error(response.message || 'No se pudo registrar el pago');
-    await loadProductionData(); renderAll();
+    progress.step(); await loadProductionData(); renderAll();
+    progress.finish();
     await offerCentralFunding(beforeCentral, fundingTuesday);
-  } catch (e) { alert(e.message || 'Error registrando el pago'); }
+  } catch (e) { alert(e.message || 'Error registrando el pago'); } finally { progress.finish(); }
 }
 async function unmarkPaid(encodedKey) {
   const key = decodeURIComponent(encodedKey), st = paymentState[key];
   if (!st) return;
   const sessionToken = sessionStorage.getItem(SESSION_KEY);
+  const progress = startSaveProgress('Reversando el pago');
   try {
     if (st.pagoId) {
       const response = await backend('unmarkPayment', { sessionToken, pagoId: st.pagoId });
       if (!response.ok) throw new Error(response.message || 'No se pudo desmarcar');
     }
-    delete paymentState[key];
-    renderWeek(); renderVehicles();
-  } catch (e) { alert(e.message || 'Error desmarcando el pago'); }
+    progress.step();
+    await loadProductionData();
+    renderAll();
+  } catch (e) { alert(e.message || 'Error desmarcando el pago'); } finally { progress.finish(); }
 }
 function distributeCurrentWeek() {
   const tuesday = weekDate();
@@ -823,6 +905,7 @@ async function confirmLatePayment() {
   const fundingWeek = paymentDistributionForMovement(r.date, realDate);
   const fundingTuesday = fundingWeek.week ? parseDate(fundingWeek.week) : operationalTuesday();
   const beforeCentral = centralFundingSnapshot(fundingTuesday);
+  const progress = startSaveProgress('Registrando el pago atrasado');
   try {
     const response = await backend('markPayment', {
       sessionToken, planId: r.planId || r.key, vehicleId: r.vehicleId,
@@ -830,9 +913,10 @@ async function confirmLatePayment() {
       montoEsperado: r.amount, montoRecibido: r.amount, estado: 'PAGADO_ATRASADO', nota: note
     });
     if (!response.ok) throw new Error(response.message || 'No se pudo registrar');
-    closeLateModal(); await loadProductionData(); renderAll();
+    closeLateModal(); progress.step(); await loadProductionData(); renderAll();
+    progress.finish();
     await offerCentralFunding(beforeCentral, fundingTuesday);
-  } catch (e) { alert(e.message || 'Error registrando el pago atrasado'); }
+  } catch (e) { alert(e.message || 'Error registrando el pago atrasado'); } finally { progress.finish(); }
 }
 
 function fullScheduleForVehicle(v) {
@@ -960,14 +1044,15 @@ async function saveVehicle() {
   if (!p.vehicle.placa || !p.vehicle.marca || !p.vehicle.modelo || !p.contract.cuota || !p.contract.fechaFirma) {
     s.textContent = 'Completá placa, marca, modelo, cuota y fecha de firma.'; s.className = 'status bad'; return;
   }
+  const progress = startSaveProgress('Guardando el vehículo y su plan');
   try {
     s.textContent = 'Guardando vehículo y plan…'; s.className = 'status';
     const r = await backend('createVehicle', { sessionToken: sessionStorage.getItem(SESSION_KEY), payload: p });
     if (!r.ok) throw new Error(r.message || 'No se pudo guardar');
     s.textContent = `Guardado correctamente · ${r.planRows || 0} pagos creados.`; s.className = 'status ok';
-    await loadProductionData(); renderAll();
+    progress.step(); await loadProductionData(); renderAll();
     window.refreshPlanInBackgroundV34?.();
-  } catch (e) { s.textContent = e.message || 'Error al guardar.'; s.className = 'status bad'; }
+  } catch (e) { s.textContent = e.message || 'Error al guardar.'; s.className = 'status bad'; } finally { progress.finish(); }
 }
 function downloadQuoteJson() {
   const p = quotePayload(), b = new Blob([JSON.stringify(p, null, 2)], { type: 'application/json' }), u = URL.createObjectURL(b), a = document.createElement('a');
@@ -1216,6 +1301,7 @@ async function startFlotillaSession() {
 }
 
 function init() {
+  $('saveProgress')?.addEventListener('cancel', event => event.preventDefault());
   // Auth first: even if another optional UI initializer fails, login stays usable.
   bindAuthUI();
   document.querySelectorAll('.navbtn').forEach(b => b.addEventListener('click', () => goToView(b.dataset.v)));
