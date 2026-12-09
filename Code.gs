@@ -58,6 +58,7 @@ function doPost(e) {
       case 'updateVehicleConfig': result = protected_(body, updateVehicleConfig_); break;
       case 'updateAccount': result = protected_(body, updateAccount_); break;
       case 'updateManagedExpenses': result = protected_(body, updateManagedExpenses_); break;
+      case 'setCataEnvelope': result = protected_(body, setCataEnvelope_); break;
       case 'createAccount': result = protected_(body, createAccount_); break;
       case 'deleteAccount': result = protected_(body, deleteAccount_); break;
       case 'getPlanDashboard': result = protected_(body, getPlanDashboard_); break;
@@ -374,7 +375,7 @@ function protected_(body, handler) {
     }
   };
   const mutations=['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota',
-    'updateAccount','updateManagedExpenses','createAccount','deleteAccount','syncManagedGlobal','rotateCollectionsAccess','revokeCollectionsAccess'];
+    'updateAccount','updateManagedExpenses','setCataEnvelope','createAccount','deleteAccount','syncManagedGlobal','rotateCollectionsAccess','revokeCollectionsAccess'];
   if (!mutations.includes(action)) return invoke();
   const lock=LockService.getScriptLock();
   if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
@@ -452,6 +453,8 @@ function bootstrap_(body, actor, session) {
     payments:sheetObjects_(ss.getSheetByName('Pagos_Reales')),plans:plansWithExternalSchedule_(vehicles,sheetObjects_(ss.getSheetByName('Plan_Pagos'))),
     reversedPayments:reversedPayments_(ss,history),uberWeeks:sheetObjects_(ss.getSheetByName('Uber_Semanas'))};
   if (!collections) {
+    data.cataEnvelopes = cataEnvelopeRows_(ss.getSheetByName(CATA_ENVELOPE_SHEET_))
+      .map(({week,accountId,cents}) => ({week,accountId,cents}));
     const sources=collectionPaymentSources_(history);
     data.payments.forEach(payment=>{
       const source=sources.get(String(payment.PagoID));
@@ -1610,6 +1613,55 @@ function log_(entity,entityId,action,detail,user){
 }
 function makePinHash_(salt,pin){return hash_(String(salt)+':'+String(pin));}
 
+
+const CATA_ENVELOPE_SHEET_ = 'Cata_Sobres';
+const CATA_ENVELOPE_HEADERS_ = ['Semana','CuentaID','GuardadoCentimos','Actualizado','ActualizadoPor'];
+
+function cataEnvelopeRows_(sheet) {
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  return sheet.getRange(2,1,sheet.getLastRow()-1,3).getValues().map(([week,accountId,cents],i) => ({
+    week:ymd_(week), accountId:String(accountId), cents:num_(cents), row:i+2
+  }));
+}
+
+function setCataEnvelope_(body, actor) {
+  const {week, accountId, cents, previousCents} = body;
+  const date = new Date(week+'T00:00:00Z');
+  if (typeof week !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(week) ||
+      date.getUTCDay() !== 2 || date.toISOString().slice(0,10) !== week ||
+      typeof accountId !== 'string' || !accountId ||
+      ![cents,previousCents].every(value => Number.isSafeInteger(value) && value >= 0)) {
+    return {ok:false,message:'Seleccioná una cuenta, una semana de Cata y un monto válido.'};
+  }
+
+  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
+  const account = sheetObjects_(main.getSheetByName('Cuentas')).find(item =>
+    String(item.CuentaID) === accountId && managedEntity_(item) === 'CATA' &&
+    String(item.Activa).toUpperCase() !== 'FALSE' &&
+    (!item.VigenteDesde || week >= ymd_(item.VigenteDesde)) &&
+    (!item.VigenteHasta || week <= ymd_(item.VigenteHasta)));
+  if (!account) return {ok:false,message:'La cuenta ya no está disponible en esta semana de Cata.'};
+
+  let sheet = main.getSheetByName(CATA_ENVELOPE_SHEET_);
+  if (sheet && sheet.getRange(1,1,1,CATA_ENVELOPE_HEADERS_.length).getValues()[0].join('|') !== CATA_ENVELOPE_HEADERS_.join('|')) {
+    return {ok:false,message:'La hoja Cata_Sobres tiene encabezados distintos a los esperados.'};
+  }
+  const existing = cataEnvelopeRows_(sheet).find(item => item.week === week && item.accountId === accountId);
+  if (existing?.cents === cents) return {ok:true};
+  if ((existing?.cents ?? 0) !== previousCents) {
+    return {ok:false,message:'Esta confirmación cambió en otra sesión. Recargá la semana para revisar el monto.'};
+  }
+
+  if (!sheet) {
+    sheet = main.insertSheet(CATA_ENVELOPE_SHEET_);
+    sheet.appendRow(CATA_ENVELOPE_HEADERS_);
+    sheet.setFrozenRows(1);
+  }
+  const values = [week,accountId,cents,new Date(),actor];
+  if (existing) sheet.getRange(existing.row,1,1,values.length).setValues([values]);
+  else sheet.appendRow(values);
+  return {ok:true};
+}
 
 function updateManagedExpenses_(body, actor) {
   const entity = body.entidad, request = body.changes;
