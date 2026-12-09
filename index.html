@@ -160,6 +160,10 @@ body.dark .saveProgress{background:#151515;color:#faf5e7}
 @keyframes cradleLeft{0%,100%{transform:rotate(39deg)}25%,75%{transform:rotate(0)}}
 @keyframes cradleRight{25%,75%{transform:rotate(0)}50%{transform:rotate(-39deg)}}
 @media(prefers-reduced-motion:reduce){.saveProgress[open] .saveCradle i{animation:none!important}}
+
+.cata-envelope-cell{min-width:142px}
+.cata-envelope-check{display:flex;align-items:center;gap:8px;margin:0;color:inherit;font-size:12px;font-weight:500;line-height:1.4;cursor:pointer}
+.cata-envelope-check input{width:16px;height:16px;flex:none;margin:0;accent-color:#ac8517}
 </style>
 </head>
 <body class="auth-locked">
@@ -562,8 +566,8 @@ body.dark .saveProgress{background:#151515;color:#faf5e7}
   <p id="saveProgressStep" role="status">Conectando con Google Sheets…</p>
 </dialog>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-<script src="./app.js?v=18"></script>
+<script src="./app.js?v=19"></script>
 <script src="./app-v3.js?v=25"></script>
 <script src="./expenses.js?v=8"></script>
-<script src="./business.js?v=14"></script>
+<script src="./business.js?v=15"></script>
 </div></body></html>
