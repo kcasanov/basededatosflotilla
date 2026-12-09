@@ -234,6 +234,7 @@ async function saveVehicleQuotaV5(event) {
   const keepOpen=event=>event.preventDefault();
   dialog.addEventListener('cancel',keepOpen);
   message.textContent='Guardando el plan de pagos…';
+  const progress = startSaveProgress('Guardando el plan de pagos');
   try {
     const result=await backend('editVehicleQuota',{...selection.request,cuotaAnterior:plan.current,
       reajustarPagoUberId:adjustable?plan.adjustableUberPaymentId:undefined,
@@ -244,19 +245,23 @@ async function saveVehicleQuotaV5(event) {
       ? ' Diferido '+money(result.deferred)+' desde el '+fmtShort(result.dueDate)+(result.tailCount>1?' hasta el '+fmtShort(result.lastDueDate):'')+'.' : '';
     const release=result.uberReleased>0?' '+money(result.uberReleased)+' de Uber quedaron sin aplicar.':'';
     const globalWarning=result.globalAdjustment?.ok===false?' Quedó pendiente revisar el archivo global.':'';
+    progress.step();
     try {
       await loadProductionData();
       renderAll();
-      window.refreshPlanInBackgroundV34?.();
+      if ($('uber')?.classList.contains('active')) await loadPlanDashboardV3(true);
+      else window.refreshPlanInBackgroundV34?.();
     } catch (_) {
       message.textContent='Cuota guardada.'+extra+release+globalWarning+' Recargá Flotilla para ver el cambio.';
       return;
     }
     dialog.close();
+    progress.finish();
     alert('Cuota actualizada a '+money(result.amount)+'.'+extra+release+globalWarning);
   } catch (error) {
     message.textContent=error.message;
   } finally {
+    progress.finish();
     dialog.removeEventListener('cancel',keepOpen);
     controls.forEach(control=>control.disabled=false);
     previewVehicleQuotaV5();
@@ -287,6 +292,7 @@ async function savePaymentV3() {
   const fundingTuesday = fundingWeek.week ? parseDate(fundingWeek.week) : operationalTuesday();
   const authorizePersonalFunding = paymentIsPersonal && !isCollectionsRole();
   const beforeCentral = authorizePersonalFunding ? centralFundingSnapshot(fundingTuesday) : null;
+  const progress = startSaveProgress('Registrando el abono');
   try {
     const after = st.received + amount;
     const payment = {
@@ -297,24 +303,32 @@ async function savePaymentV3() {
     const res = await submitPaymentV5(payment, entity);
     if (!res.ok) throw new Error(res.message || 'No se pudo registrar el abono');
     closePaymentV3();
-    reportManagedPaymentSyncV5(res.globalDistribution);
-    if (res.recovered) {
-      renderAll();
-      window.refreshPlanInBackgroundV34?.();
-      if (!isCollectionsRole()) void confirmManagedDistributionV5(payment.sessionToken, entity);
-      return;
+    let distribution = res.globalDistribution;
+    if (res.recovered && !isCollectionsRole()) {
+      progress.step('Confirmando la distribución en el archivo global…');
+      distribution = await confirmManagedDistributionV5(payment.sessionToken, entity);
     }
+    progress.step();
     try {
-      await loadProductionData();
+      if (!res.recovered) await loadProductionData();
       renderAll();
       window.refreshPlanInBackgroundV34?.();
     } catch (_) {
+      progress.finish();
+      reportManagedPaymentSyncV5(distribution);
       alert('El abono quedó guardado. Recargá para ver la cuota actualizada.');
       return;
     }
+    progress.finish();
+    reportManagedPaymentSyncV5(distribution);
     if (authorizePersonalFunding) await offerCentralFunding(beforeCentral, fundingTuesday);
-  } catch (e) { alert(e.message || 'Error registrando el abono'); }
-  finally { $('savePaymentButton').disabled = false; }
+  } catch (e) {
+    progress.finish();
+    alert(e.message || 'Error registrando el abono');
+  } finally {
+    progress.finish();
+    $('savePaymentButton').disabled = false;
+  }
 }
 async function submitPaymentV5(payment, entity) {
   try {
@@ -343,10 +357,9 @@ async function confirmManagedDistributionV5(sessionToken, entity) {
   const pending = {ok:false, pending:true, entity, message:'Abono guardado en Flotilla. Verificando la distribución en el archivo global…'};
   if (typeof showManagedGlobalResultV5 === 'function') showManagedGlobalResultV5(pending);
   try {
-    const result = await backend('syncManagedGlobal', {sessionToken, entidad:entity});
-    reportManagedPaymentSyncV5(result);
+    return await backend('syncManagedGlobal', {sessionToken, entidad:entity});
   } catch (_) {
-    reportManagedPaymentSyncV5({ok:false, entity, message:'La confirmación del archivo global quedó pendiente.'});
+    return {ok:false, entity, message:'La confirmación del archivo global quedó pendiente.'};
   }
 }
 
@@ -655,6 +668,7 @@ async function saveDannyQuotaV3(event) {
   controls.forEach(control=>control.disabled=true);
   const message=$('dannyQuotaMessage');
   message.textContent='Guardando…';
+  const progress = startSaveProgress('Guardando la cuota');
   try {
     const result=await backend('editDannyQuota',{sessionToken:sessionStorage.getItem(SESSION_KEY),
       fechaProgramada:$('dannyQuotaDate').value,diasTrabajados:days});
@@ -664,6 +678,7 @@ async function saveDannyQuotaV3(event) {
       ? money(result.deferred)+' diferidos en '+tailCount+' cuota'+(tailCount===1?'':'s')+' desde el '+fmtShort(result.dueDate)+'.'
       : 'El plan quedó sin cuotas diferidas.');
     message.textContent=confirmation;
+    progress.step();
     try {
       const form=uberFormV3('s1');
       const fields=['targetDate','gains','returns','adjustments','cash','ocrText'];
@@ -678,11 +693,13 @@ async function saveDannyQuotaV3(event) {
         if (name!=='targetDate'||[...field.options].some(option=>option.value===draft[name])) field.value=draft[name];
       });
       $('dannyQuotaDialog').close();
+      progress.finish();
       alert(confirmation);
     } catch (_) { message.textContent=confirmation+' Recargá para ver los montos.'; }
   } catch(error) {
     message.textContent=error.message || 'No se pudo confirmar el ajuste.';
   } finally {
+    progress.finish();
     controls.forEach(control=>control.disabled=false);
     updateDannyQuotaPreviewV3();
   }
@@ -718,14 +735,17 @@ async function saveUberWeekV3(vehicleId) {
   const confirmPersonalFunding=uberIsPersonal && !isCollectionsRole();
   const beforeCentral=confirmPersonalFunding?centralFundingSnapshot(uberFundingTuesday):null;
   button.disabled=true;
+  const progress = startSaveProgress('Guardando la semana de Uber');
   try{
     const r=await backend('saveUberWeek',payload); if(!r.ok)throw new Error(r.message||'No se pudo guardar');
+    progress.step();
     await loadProductionData(); await loadPlanDashboardV3(true); renderAll();
+    progress.finish();
     alert(`Semana guardada. Disponible Uber: ${money(r.rawAvailable)} · saldo arrastrado: ${money(r.carryIn||0)} · pendiente de esa cuota: ${money(r.targetPending)}${Number(r.unapplied||0)>0?' · sobrante no arrastrado: '+money(r.unapplied):''}.`);
     if(confirmPersonalFunding)await offerCentralFunding(beforeCentral,uberFundingTuesday);
     reportManagedPaymentSyncV5(r.globalDistribution);
-  }catch(e){alert(e.message||'Error guardando Uber');}
-  finally{button.disabled=false;}
+  }catch(e){progress.finish(); alert(e.message||'Error guardando Uber');}
+  finally{progress.finish(); button.disabled=false;}
 }
 
 function jumpToWeekV3(date) {
@@ -837,7 +857,7 @@ function closeConfigV3(){$('configModal').classList.remove('show');}
 async function saveVehicleConfigV3(vehicleId){
   const row=document.querySelector(`[data-config-row="${CSS.escape(vehicleId)}"]`);if(!row)return;
   const get=n=>row.querySelector(`[data-c="${n}"]`),payload={sessionToken:sessionStorage.getItem(SESSION_KEY),vehicleId,nombre:get('name').value.trim(),placa:get('plate').value.trim(),chofer:get('driver').value.trim(),tipoCobro:get('type').value,entidad:get('entity').value,planSheetTab:get('tab').value.trim(),operacionEstado:get('state').value,planIntegracionActiva:get('integration').checked};
-  try{const r=await backend('updateVehicleConfig',payload);if(!r.ok)throw new Error(r.message||'No se pudo guardar');await loadProductionData();renderAll();renderConfigV3();window.refreshPlanInBackgroundV34?.();}
+  try{await saveAndRefresh('updateVehicleConfig',payload,'Guardando la configuración');renderConfigV3();window.refreshPlanInBackgroundV34?.();}
   catch(e){alert(e.message||'Error guardando configuración');}
 }
 
@@ -1408,10 +1428,12 @@ async function reverseMovement(id) {
     : '¿Reversar este abono de '+money(movement.amount)+' del '+fmtShort(movement.date)+'?';
   if (!confirm(question)) return;
 
+  const progress = startSaveProgress('Reversando el pago');
   try {
     const r = await backend(isUber ? 'reverseUberWeek' : 'unmarkPayment', {
       sessionToken: sessionStorage.getItem(SESSION_KEY), pagoId: id, uberSemanaId: run?.id
     });
+    progress.step();
     if (r.notFound) {
       await loadProductionData();
       renderAll();
@@ -1420,15 +1442,19 @@ async function reverseMovement(id) {
     if (selectedPaymentV3) closePaymentV3();
     applyReversalsV5(r);
     renderAll();
-    reportManagedPaymentSyncV5(r.globalDistribution);
     try {
       await loadProductionData();
       renderAll();
-      window.refreshPlanInBackgroundV34?.();
+      if ($('uber')?.classList.contains('active')) await loadPlanDashboardV3(true);
+      else window.refreshPlanInBackgroundV34?.();
     } catch (_) {
+      progress.finish();
+      reportManagedPaymentSyncV5(r.globalDistribution);
       alert('La reversa quedó guardada. Recargá la página para traer el resto de los datos actualizados.');
       return;
     }
+    progress.finish();
+    reportManagedPaymentSyncV5(r.globalDistribution);
     if (r.alreadyReversed) return alert('La reversa ya estaba registrada. Se actualizó el historial.');
     if (r.globalDistribution?.ok) return alert('Pago reversado. La distribución del archivo global quedó actualizada.');
     if(r.globalAdjustment?.ok===false){
@@ -1450,9 +1476,12 @@ async function reverseMovement(id) {
       alert('Abono reversado. Se actualizaron la cuota y el historial.');
     }
   } catch (error) {
+    progress.finish();
     alert(error.message==='HTTP_401'
       ? 'El sitio rechazó la reversa (HTTP 401). Recargá Flotilla y volvé a iniciar sesión si te lo pide.'
       : error.message);
+  } finally {
+    progress.finish();
   }
 }
 document.addEventListener('DOMContentLoaded',()=>{
