@@ -17,8 +17,6 @@
   const drafts = new Map();
   const editing = new Set();
 
-  let draggedId = null;
-
   function rawTypeLocal(type) {
     if (type === 'automatic') return 'AUTOMATICO_PLAN';
     if (type === 'remainder') return 'REMANENTE';
@@ -306,7 +304,7 @@
       return separator + `
         <tr
           data-expense-local-id="${escapeAttrV3(d.id)}"
-          data-expense-local-priority="${escapeAttrV3(d.priority)}"
+          data-order-id="${escapeAttrV3(d.id)}" data-order-priority="${escapeAttrV3(d.priority)}"
           class="${dirty ? 'expenseDirtyLocal' : ''}"
         >
 
@@ -317,8 +315,9 @@
                 : `<span
                     class="expenseDragHandleLocal"
                     draggable="true"
-                    data-drag-local="${escapeAttrV3(d.id)}"
-                    title="Arrastrar para cambiar orden"
+                    tabindex="0"
+                    aria-label="Mover ${escapeAttrV3(d.name)}"
+                    title="Arrastrá o usá las flechas ↑ y ↓"
                   >☰</span>`
             }
 
@@ -385,7 +384,14 @@
     }).join('');
 
     bindExpenseEditorsLocal();
-    bindExpenseDragLocal();
+    bindExpenseOrdering(body, (source, target) => {
+      const group = orderedDraftsLocal().filter(row => row.priority === drafts.get(source).priority);
+      const to = group.findIndex(row => row.id === target);
+      const [moving] = group.splice(group.findIndex(row => row.id === source), 1);
+      group.splice(to, 0, moving);
+      group.forEach((item, index) => { item.order = index + 1; });
+      renderExpenseConfig();
+    });
     updateToolbarLocal();
   };
 
@@ -452,98 +458,6 @@
       });
   }
 
-  function bindExpenseDragLocal() {
-    document
-      .querySelectorAll('[data-drag-local]')
-      .forEach(handle => {
-        handle.addEventListener('dragstart', e => {
-          draggedId = handle.dataset.dragLocal;
-
-          if (e.dataTransfer) {
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', draggedId);
-          }
-        });
-
-        handle.addEventListener('dragend', () => {
-          draggedId = null;
-
-          document
-            .querySelectorAll('.dragOverLocal')
-            .forEach(x => x.classList.remove('dragOverLocal'));
-        });
-      });
-
-    document
-      .querySelectorAll('[data-expense-local-id]')
-      .forEach(row => {
-
-        row.addEventListener('dragover', e => {
-          if (!draggedId) return;
-
-          const source = drafts.get(draggedId);
-          const target = drafts.get(row.dataset.expenseLocalId);
-
-          if (!source || !target) return;
-
-          // Para cambiar prioridad hay que usar ✏️.
-          if (source.priority !== target.priority) return;
-
-          e.preventDefault();
-          row.classList.add('dragOverLocal');
-        });
-
-        row.addEventListener('dragleave', () => {
-          row.classList.remove('dragOverLocal');
-        });
-
-        row.addEventListener('drop', e => {
-          e.preventDefault();
-
-          row.classList.remove('dragOverLocal');
-
-          const targetId = row.dataset.expenseLocalId;
-
-          if (!draggedId || draggedId === targetId) return;
-
-          const source = drafts.get(draggedId);
-          const target = drafts.get(targetId);
-
-          if (!source || !target) return;
-
-          if (source.priority !== target.priority) {
-            alert(
-              'Para cambiar una cuenta de prioridad, usá ✏️ Editar. ' +
-              'Arrastrar solamente cambia el orden dentro de la misma prioridad.'
-            );
-            return;
-          }
-
-          const group = [...drafts.values()]
-            .filter(x => x.priority === source.priority)
-            .sort((a, b) =>
-              Number(a.order || 99) - Number(b.order || 99)
-            );
-
-          const from = group.findIndex(x => x.id === draggedId);
-          const to = group.findIndex(x => x.id === targetId);
-
-          if (from < 0 || to < 0) return;
-
-          const [moving] = group.splice(from, 1);
-          group.splice(to, 0, moving);
-
-          group.forEach((item, index) => {
-            item.order = index + 1;
-          });
-
-          draggedId = null;
-
-          renderExpenseConfig();
-        });
-      });
-  }
-
   window.editExpenseLocal = function(id) {
     if (!drafts.has(id)) return;
 
@@ -584,6 +498,7 @@ window.removeExpenseLocal = async function(id) {
     button.textContent = 'Quitando…';
   }
 
+  const progress = startSaveProgress('Quitando la cuenta');
   try {
     const response = await backend('deleteAccount', {
       sessionToken: sessionStorage.getItem(SESSION_KEY),
@@ -596,15 +511,20 @@ window.removeExpenseLocal = async function(id) {
     drafts.delete(String(id));
     originals.delete(String(id));
     editing.delete(String(id));
+    progress.step();
     await loadProductionData();
     renderAll();
+    progress.finish();
     alert('Cuenta eliminada de Gastos y prioridades. El historial se conservó.');
   } catch (error) {
     if (button) {
       button.disabled = false;
       button.textContent = 'Eliminar';
     }
+    progress.finish();
     alert(error.message || 'Error eliminando la cuenta.');
+  } finally {
+    progress.finish();
   }
 };
 async function saveAllExpensesLocal() {
@@ -619,6 +539,8 @@ async function saveAllExpensesLocal() {
     btn.textContent = `Guardando 0/${ids.length}…`;
   }
 
+  const progress = startSaveProgress('Guardando gastos y prioridades');
+  let refreshFailed = false;
   let completed = 0;
   const failed = [];
 
@@ -662,47 +584,56 @@ async function saveAllExpensesLocal() {
     }
   }
 
-  for (const id of ids) {
-    try {
-      await saveOne(id);
+  try {
+    for (const id of ids) {
+      try {
+        await saveOne(id);
 
-      completed++;
+        completed++;
+        progress.step(`Guardando en Google Sheets… ${completed} de ${ids.length}`);
 
-      // IMPORTANTÍSIMO:
-      // esta fila ya quedó guardada, así que actualizamos
-      // su baseline individualmente.
-      originals.set(
-        id,
-        copyLocal(drafts.get(id))
-      );
-      const saved = expenseConfig.find(account => String(account.id) === id);
-      if (saved) Object.assign(saved, copyLocal(drafts.get(id)));
+        // IMPORTANTÍSIMO:
+        // esta fila ya quedó guardada, así que actualizamos
+        // su baseline individualmente.
+        originals.set(
+          id,
+          copyLocal(drafts.get(id))
+        );
+        const saved = expenseConfig.find(account => String(account.id) === id);
+        if (saved) Object.assign(saved, copyLocal(drafts.get(id)));
 
-      if (btn) {
-        btn.textContent =
-          `Guardando ${completed}/${ids.length}…`;
+        if (btn) {
+          btn.textContent =
+            `Guardando ${completed}/${ids.length}…`;
+        }
+
+      } catch (err) {
+        failed.push({
+          id,
+          error: err.message || 'Error desconocido'
+        });
+
+        // NO recargamos y NO borramos drafts.
+        // Lo pendiente sigue visible como "Sin guardar".
       }
-
-    } catch (err) {
-      failed.push({
-        id,
-        error: err.message || 'Error desconocido'
-      });
-
-      // NO recargamos y NO borramos drafts.
-      // Lo pendiente sigue visible como "Sin guardar".
     }
+
+    if (completed) {
+      progress.step();
+      try { await loadProductionData(); }
+      catch (_) { refreshFailed = true; }
+      renderAll();
+    } else {
+      renderExpenseConfig();
+    }
+  } finally {
+    progress.finish();
+    updateToolbarLocal();
   }
 
-  if (completed) {
-    renderAll();
-    // Confirm the saved ordering and amounts from the server in the background.
-    void window.refreshCoreInBackgroundV34?.();
-  } else {
-    renderExpenseConfig();
-  }
-
-  if (!failed.length) {
+  if (refreshFailed) {
+    alert(`Se guardaron ${completed} de ${ids.length} cambios. Recargá Flotilla para confirmar los datos actualizados.`);
+  } else if (!failed.length) {
     alert(
       ids.length === 1
         ? 'Cambio guardado correctamente.'
@@ -719,7 +650,6 @@ async function saveAllExpensesLocal() {
     );
   }
 
-  updateToolbarLocal();
 }
 
   /*
