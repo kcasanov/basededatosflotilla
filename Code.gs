@@ -57,6 +57,7 @@ function doPost(e) {
       case 'createVehicle': result = protected_(body, createVehicle_); break;
       case 'updateVehicleConfig': result = protected_(body, updateVehicleConfig_); break;
       case 'updateAccount': result = protected_(body, updateAccount_); break;
+      case 'updateManagedExpenses': result = protected_(body, updateManagedExpenses_); break;
       case 'createAccount': result = protected_(body, createAccount_); break;
       case 'deleteAccount': result = protected_(body, deleteAccount_); break;
       case 'getPlanDashboard': result = protected_(body, getPlanDashboard_); break;
@@ -373,7 +374,7 @@ function protected_(body, handler) {
     }
   };
   const mutations=['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota',
-    'updateAccount','createAccount','deleteAccount','syncManagedGlobal','rotateCollectionsAccess','revokeCollectionsAccess'];
+    'updateAccount','updateManagedExpenses','createAccount','deleteAccount','syncManagedGlobal','rotateCollectionsAccess','revokeCollectionsAccess'];
   if (!mutations.includes(action)) return invoke();
   const lock=LockService.getScriptLock();
   if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
@@ -1609,6 +1610,84 @@ function log_(entity,entityId,action,detail,user){
 }
 function makePinHash_(salt,pin){return hash_(String(salt)+':'+String(pin));}
 
+
+function updateManagedExpenses_(body, actor) {
+  const entity = body.entidad, request = body.changes;
+  const fail = message => ({ok:false,message});
+  if (!['NEGOCIO','CATA'].includes(entity) || !Array.isArray(request) || request.length === 0) {
+    return fail('Seleccioná los gastos de Negocio o Cata que querés cambiar.');
+  }
+  const sheet = SpreadsheetApp.openById(mainSpreadsheetId_()).getSheetByName('Cuentas');
+  const [headers, ...values] = sheet.getDataRange().getValues();
+  const index = Object.fromEntries(headers.map((name,i) => [name,i]));
+  const required = ['CuentaID','Entidad','Activa','Nombre','Tipo','Periodicidad','Monto','Prioridad','Orden'];
+  if (!required.every(name => index[name] !== undefined)) return fail('Faltan columnas de configuración en Cuentas.');
+  const byId = new Map(values.map((values,i) => [String(values[index.CuentaID]), {values, row:i+2}]));
+  const priorities = {critical:'CRITICA', medium:'MEDIA', low:'BAJA'};
+  const types = {SEMANAL:'SEMANAL', MENSUAL:'SEMANAL', AUTOMATICO:'AUTOMATICO_PLAN', REMANENTE:'REMANENTE'};
+  const seen = new Set(), updates = [];
+
+  for (const patch of request) {
+    const {id, before, changes} = patch || {};
+    const account = byId.get(id);
+    if (!account || seen.has(id) ||
+        String(account.values[index.Entidad]).toUpperCase() !== entity ||
+        String(account.values[index.Activa]).toUpperCase() === 'FALSE') {
+      return fail('Una cuenta cambió o ya no pertenece a esta vista. Recargá Flotilla.');
+    }
+    seen.add(id);
+    if (!before || !changes || Object.keys(changes).some(key => !['name','period','amount','priority','order'].includes(key))) {
+      return fail('Hay cambios de gastos inválidos.');
+    }
+
+    const oldType = account.values[index.Tipo], oldPriority = account.values[index.Prioridad];
+    const stored = {
+      name:String(account.values[index.Nombre] || id),
+      period:oldType === 'AUTOMATICO_PLAN' ? 'AUTOMATICO' : oldType === 'REMANENTE' ? 'REMANENTE' :
+        String(account.values[index.Periodicidad]).toUpperCase() === 'MENSUAL' ? 'MENSUAL' : 'SEMANAL',
+      amount:Number(account.values[index.Monto] || 0),
+      priority:oldPriority === 'CRITICA' ? 'critical' : oldPriority === 'MEDIA' ? 'medium' : 'low',
+      order:Number(account.values[index.Orden] || 99)
+    };
+    const desired = {...changes};
+    if (desired.name !== undefined) {
+      if (typeof desired.name !== 'string' || !desired.name.trim()) return fail('Ingresá un nombre para cada cuenta.');
+      desired.name = desired.name.trim();
+    }
+    if (desired.period !== undefined && !Object.prototype.hasOwnProperty.call(types,desired.period)) return fail('La periodicidad no es válida.');
+    if (desired.priority !== undefined && !Object.prototype.hasOwnProperty.call(priorities,desired.priority)) return fail('La prioridad no es válida.');
+    if (desired.amount !== undefined && (!Number.isFinite(desired.amount) || desired.amount < 0)) return fail('El monto no es válido.');
+    if (desired.order !== undefined && (!Number.isSafeInteger(desired.order) || desired.order < 1)) return fail('La posición no es válida.');
+    const period = desired.period ?? stored.period;
+    if (desired.amount !== undefined && types[period] !== 'SEMANAL') delete desired.amount;
+
+    const fields = {};
+    for (const [key, value] of Object.entries(desired)) {
+      if (stored[key] === value) continue;
+      if (stored[key] !== before[key]) return fail('Otra sesión editó una de estas cuentas. Recargá Flotilla antes de guardar.');
+      if (key === 'name') fields.Nombre = value;
+      if (key === 'amount') fields.Monto = value;
+      if (key === 'priority') fields.Prioridad = priorities[value];
+      if (key === 'order') fields.Orden = value;
+      if (key === 'period') {
+        fields.Tipo = types[value];
+        fields.Periodicidad = value;
+      }
+    }
+    if (Object.keys(fields).length) updates.push({id, row:account.row, fields});
+  }
+
+  for (const update of updates) {
+    for (const [name, value] of Object.entries(update.fields)) {
+      const cell = sheet.getRange(update.row, index[name]+1);
+      const text = name === 'Nombre' && value.startsWith('=') ? "'"+value : value;
+      cell.setValue(text);
+    }
+  }
+  if (updates.length) log_('CUENTA',entity,'UPDATE_MANAGED_EXPENSES',
+    JSON.stringify(updates.map(({id,fields}) => ({id,...fields}))),actor);
+  return {ok:true,updated:updates.length};
+}
 
 function updateAccount_(body,device){
   const accountId=String(body.accountId||'').trim();

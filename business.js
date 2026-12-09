@@ -146,14 +146,21 @@ async function syncManagedGlobalV5() {
   const button = $('bizGlobalSync');
   const entity = activeManagedEntityV5;
   button.disabled = true;
+  const progress = startSaveProgress('Actualizando el archivo global');
   try {
     const result = await backend('syncManagedGlobal', {
       sessionToken:sessionStorage.getItem(SESSION_KEY), entidad:entity
     });
+    if (result.ok) {
+      progress.step();
+      await loadProductionData();
+      renderAll();
+    }
     if (entity === activeManagedEntityV5) showManagedGlobalResultV5(result);
   } catch (error) {
     if (entity === activeManagedEntityV5) showManagedGlobalResultV5({ok:false,message:error.message});
   } finally {
+    progress.finish();
     button.disabled = false;
   }
 }
@@ -239,41 +246,158 @@ function rawBizPeriod(type,periodicity) {
   if(type==='remainder') return 'REMANENTE';
   return periodicity==='MENSUAL'?'MENSUAL':'SEMANAL';
 }
-function renderBusinessExpenseConfig() {
-  if(!$('bizExpenseConfigBody')) return;
-  const rows=managedExpenseConfigV5().slice().sort(bizExpensePriority);
-  $('bizExpenseConfigBody').innerHTML=rows.map(function(e){
-    const p=rawBizPeriod(e.type,e.periodicity),disabled=(p==='AUTOMATICO'||p==='REMANENTE')?' disabled':'';
-    return '<tr data-biz-expense="'+escapeAttrV3(e.id)+'"><td><input data-b="order" type="number" min="1" value="'+Number(e.order||1)+'" style="width:70px"></td><td><input data-b="name" value="'+escapeAttrV3(e.name)+'"></td><td><select data-b="period"><option value="SEMANAL" '+(p==='SEMANAL'?'selected':'')+'>Semanal</option><option value="MENSUAL" '+(p==='MENSUAL'?'selected':'')+'>Mensual</option><option value="AUTOMATICO" '+(p==='AUTOMATICO'?'selected':'')+'>Automático</option><option value="REMANENTE" '+(p==='REMANENTE'?'selected':'')+'>Remanente</option></select></td><td><input data-b="amount" type="number" min="0" step="500" value="'+Number(e.amount||0)+'"'+disabled+'></td><td><select data-b="priority"><option value="CRITICA" '+(e.priority==='critical'?'selected':'')+'>Crítica</option><option value="MEDIA" '+(e.priority==='medium'?'selected':'')+'>Media</option><option value="BAJA" '+(e.priority==='low'?'selected':'')+'>Baja</option></select></td><td><div class="rowActions"><button class="dark miniBtn" onclick="saveBusinessExpenseV4(\''+escapeAttrV3(e.id)+'\')">Guardar</button>'+(e.type==='automatic'||e.type==='remainder'?'':'<button class="light miniBtn" onclick="deleteBusinessExpenseV4(\''+escapeAttrV3(e.id)+'\')">Quitar</button>')+'</div></td></tr>';
-  }).join('');
-  document.querySelectorAll('[data-biz-expense] [data-b="period"]').forEach(function(sel){
-    sel.onchange=function(){const row=sel.closest('[data-biz-expense]'),amount=row.querySelector('[data-b="amount"]'); amount.disabled=['AUTOMATICO','REMANENTE'].includes(sel.value);};
+const managedExpenseDrafts = { NEGOCIO: new Map(), CATA: new Map() };
+const managedExpensePeriods = { SEMANAL: 'Semanal', MENSUAL: 'Mensual', AUTOMATICO: 'Automático', REMANENTE: 'Remanente' };
+const managedExpensePriorities = { critical: 'Crítica', medium: 'Media', low: 'Baja' };
+
+function managedExpenseSnapshot(account) {
+  return {name:account.name, period:rawBizPeriod(account.type, account.periodicity),
+    amount:account.amount, priority:account.priority, order:account.order};
+}
+
+function setManagedExpenseField(account, field, value) {
+  const drafts = managedExpenseDrafts[activeManagedEntityV5];
+  const draft = drafts.get(account.id) || {before:{}, changes:{}};
+  const original = draft.before[field] ?? managedExpenseSnapshot(account)[field];
+  if (value === original) {
+    delete draft.before[field];
+    delete draft.changes[field];
+  } else {
+    draft.before[field] = original;
+    draft.changes[field] = value;
+  }
+  if (Object.keys(draft.changes).length) drafts.set(account.id, draft);
+  else drafts.delete(account.id);
+}
+
+function updateManagedExpenseToolbar() {
+  const count = managedExpenseDrafts[activeManagedEntityV5].size;
+  const button = $('bizSaveExpenses');
+  button.disabled = !count;
+  button.textContent = count ? 'Guardar cambios ('+count+')' : 'Guardar cambios';
+}
+
+function moveManagedExpense(rows, source, target) {
+  const group = rows.filter(row => row.priority === rows.find(item => item.id === source).priority);
+  const to = group.findIndex(row => row.id === target);
+  const [moving] = group.splice(group.findIndex(row => row.id === source), 1);
+  group.splice(to, 0, moving);
+
+  // Desempata como la tabla original, incluso cuando dos cuentas comparten el mismo número.
+  const originalIds = new Set(group.map(row => row.id));
+  const baseline = managedExpenseConfigV5().filter(row => originalIds.has(row.id))
+    .map(account => ({...account, priority:group[0].priority})).sort(bizExpensePriority);
+  const restored = baseline.every((account, index) => account.id === group[index].id);
+  const sheetOrder = new Map(managedExpenseConfigV5().map((account,index) => [account.id,index]));
+  let previous = 0;
+  group.forEach((row, index) => {
+    const minimum = index > 0 && sheetOrder.get(group[index-1].id) > sheetOrder.get(row.id) ? previous+1 : previous;
+    const order = restored ? row.account.order : Math.max(minimum, Number(baseline[index].order) || 1);
+    setManagedExpenseField(row.account, 'order', order);
+    previous = order;
   });
 }
-async function saveBusinessExpenseV4(id) {
-  const row=document.querySelector('[data-biz-expense="'+CSS.escape(id)+'"]'); if(!row)return;
-  const get=function(k){return row.querySelector('[data-b="'+k+'"]');},period=get('period').value;
-  const tipo=period==='AUTOMATICO'?'AUTOMATICO_PLAN':period==='REMANENTE'?'REMANENTE':'SEMANAL';
-  const payload={sessionToken:sessionStorage.getItem(SESSION_KEY),accountId:id,nombre:get('name').value.trim(),tipo:tipo,monto:Number(get('amount').value||0),prioridad:get('priority').value,orden:Number(get('order').value||1),vigenteDesde:(managedExpenseConfigV5().find(function(e){return e.id===id;})||{}).from||'',vigenteHasta:(managedExpenseConfigV5().find(function(e){return e.id===id;})||{}).to||'',entidad:activeManagedEntityV5,periodicidad:period};
-  try{const r=await backend('updateAccount',payload);if(!r.ok)throw new Error(r.message||'No se pudo guardar');await loadProductionData();renderAll();renderBusinessAll();}
-  catch(e){alert(e.message||'Error guardando gasto de Negocio');}
+
+function renderBusinessExpenseConfig() {
+  const body = $('bizExpenseConfigBody');
+  if (!body || isCollectionsPortal() || isCollectionsRole()) return;
+  const drafts = managedExpenseDrafts[activeManagedEntityV5];
+  const rows = managedExpenseConfigV5().map(account => ({
+    ...account, ...managedExpenseSnapshot(account), ...drafts.get(account.id)?.changes, account
+  })).sort(bizExpensePriority);
+  const options = (choices, current) => Object.entries(choices).map(([key, label]) =>
+    '<option value="'+key+'"'+(key===current?' selected':'')+'>'+label+'</option>').join('');
+  let group = '';
+  body.innerHTML = rows.map(row => {
+    const id = escapeAttrV3(row.id), dirty = drafts.has(row.id);
+    const separator = row.priority === group ? '' :
+      '<tr class="expensePriorityGroupLocal"><td colspan="6">'+managedExpensePriorities[row.priority]+'</td></tr>';
+    group = row.priority;
+    return separator + [
+      '<tr data-order-id="'+id+'" data-order-priority="'+row.priority+'" class="'+(dirty?'expenseDirtyLocal':'')+'">',
+      '<td class="expenseOrderLocal"><span class="expenseDragHandleLocal" tabindex="0" draggable="true" aria-label="Mover '+escapeAttrV3(row.name)+'" title="Arrastrá o usá las flechas ↑ y ↓">☰</span><b>'+row.order+'</b></td>',
+      '<td><input aria-label="Nombre" data-b="name" value="'+escapeAttrV3(row.name)+'"></td>',
+      '<td><select aria-label="Periodicidad" data-b="period">'+options(managedExpensePeriods,row.period)+'</select></td>',
+      '<td><input aria-label="Monto" data-b="amount" type="number" min="0" step="any" value="'+row.amount+'"'+(row.period==='AUTOMATICO'||row.period==='REMANENTE'?' disabled':'')+'></td>',
+      '<td><select aria-label="Prioridad" data-b="priority">'+options(managedExpensePriorities,row.priority)+'</select></td>',
+      '<td>'+(row.type==='automatic'||row.type==='remainder'?'':'<button type="button" class="light miniBtn" data-remove-expense>Quitar</button>')+'</td></tr>'
+    ].join('');
+  }).join('');
+  const accounts = new Map(rows.map(row => [row.id, row.account]));
+  body.querySelectorAll('[data-order-id]').forEach(row => {
+    const account = accounts.get(row.dataset.orderId);
+    row.querySelector('[data-remove-expense]')?.addEventListener('click', () => deleteBusinessExpenseV4(account.id));
+    row.querySelectorAll('[data-b]').forEach(input => input.addEventListener('input', () => {
+      const field = input.dataset.b;
+      setManagedExpenseField(account, field, field === 'amount' ? input.valueAsNumber : input.value);
+      row.classList.toggle('expenseDirtyLocal', drafts.has(account.id));
+      $('bizExpenseSaveStatus').textContent = '';
+      updateManagedExpenseToolbar();
+      if (field === 'period' && ['AUTOMATICO','REMANENTE'].includes(input.value)) setManagedExpenseField(account, 'amount', account.amount);
+      if (field === 'priority' || field === 'period') renderBusinessExpenseConfig();
+    }));
+  });
+  bindExpenseOrdering(body, (source, target) => {
+    moveManagedExpense(rows, source, target);
+    $('bizExpenseSaveStatus').textContent = '';
+    renderBusinessExpenseConfig();
+  });
+  updateManagedExpenseToolbar();
+}
+
+async function saveManagedExpenses() {
+  const entity = activeManagedEntityV5, drafts = managedExpenseDrafts[entity];
+  if (!drafts.size) return;
+  const status = $('bizExpenseSaveStatus');
+  const changes = Array.from(drafts, ([id, patch]) => ({id, ...patch}));
+  if (changes.some(({changes}) => changes.name !== undefined && !changes.name.trim() ||
+      changes.amount !== undefined && (!Number.isFinite(changes.amount) || changes.amount < 0))) {
+    status.textContent = 'Completá los nombres y montos antes de guardar.';
+    return;
+  }
+  const progress = startSaveProgress('Guardando gastos y prioridades');
+  let saved = false;
+  try {
+    const result = await backend('updateManagedExpenses', {
+      sessionToken:sessionStorage.getItem(SESSION_KEY), entidad:entity, changes
+    });
+    if (!result?.ok) throw new Error(result?.message || 'No pude guardar los cambios.');
+    saved = true;
+    progress.step();
+    await loadProductionData();
+    drafts.clear();
+    renderAll();
+    status.textContent = result.updated ? 'Gastos y prioridades guardados.' : 'El orden y los gastos ya estaban guardados.';
+  } catch (error) {
+    status.textContent = saved ? 'Los cambios quedaron guardados. Recargá Flotilla para verlos.' :
+      (error.message || 'No pude confirmar el guardado. Los cambios siguen en esta vista para reintentar.');
+  } finally {
+    progress.finish();
+  }
 }
 async function createBusinessExpenseV4() {
-  const name=$('bizNewName').value.trim(),period=$('bizNewPeriod').value;
-  if(!name)return alert('Ingresá un nombre.');
-  const tipo=period==='AUTOMATICO'?'AUTOMATICO_PLAN':period==='REMANENTE'?'REMANENTE':'SEMANAL';
-  try{
-    const r=await backend('createAccount',{sessionToken:sessionStorage.getItem(SESSION_KEY),nombre:name,tipo:tipo,monto:Number($('bizNewAmount').value||0),prioridad:$('bizNewPriority').value,orden:Number($('bizNewOrder').value||99),vigenteDesde:isoDate(crTodayUTC()),vigenteHasta:'',entidad:activeManagedEntityV5,periodicidad:period});
-    if(!r.ok)throw new Error(r.message||'No se pudo crear');
-    $('bizNewName').value='';$('bizNewAmount').value='0';
-    await loadProductionData();renderAll();renderBusinessAll();
-  }catch(e){alert(e.message||'Error creando gasto de Negocio');}
+  const name = $('bizNewName').value.trim(), period = $('bizNewPeriod').value;
+  if (!name) return alert('Ingresá un nombre.');
+  const tipo = period==='AUTOMATICO'?'AUTOMATICO_PLAN':period==='REMANENTE'?'REMANENTE':'SEMANAL';
+  try {
+    await saveAndRefresh('createAccount', {
+      sessionToken:sessionStorage.getItem(SESSION_KEY), nombre:name, tipo, monto:Number($('bizNewAmount').value||0),
+      prioridad:$('bizNewPriority').value, orden:99, vigenteDesde:isoDate(crTodayUTC()),
+      entidad:activeManagedEntityV5, periodicidad:period
+    }, 'Agregando la cuenta');
+    $('bizNewName').value=''; $('bizNewAmount').value='0';
+  } catch (error) { alert(error.message || 'Error creando el gasto.'); }
 }
 async function deleteBusinessExpenseV4(id) {
-  const e=managedExpenseConfigV5().find(function(x){return x.id===id;}); if(!e)return;
-  if(!confirm('¿Quitar '+e.name+' de los gastos de '+managedLabelV5()+'? El historial no se elimina.'))return;
-  try{const r=await backend('deleteAccount',{sessionToken:sessionStorage.getItem(SESSION_KEY),accountId:id});if(!r.ok)throw new Error(r.message||'No se pudo quitar');await loadProductionData();renderAll();renderBusinessAll();}
-  catch(err){alert(err.message||'Error quitando gasto');}
+  const account = managedExpenseConfigV5().find(row => row.id === id);
+  if (!account) return;
+  if (managedExpenseDrafts[activeManagedEntityV5].has(id)) {
+    return alert('Guardá los cambios pendientes de esta cuenta antes de quitarla.');
+  }
+  if (!confirm('¿Quitar '+account.name+' de los gastos de '+managedLabelV5()+'? El historial se conserva.')) return;
+  try {
+    await saveAndRefresh('deleteAccount', {sessionToken:sessionStorage.getItem(SESSION_KEY), accountId:id}, 'Quitando la cuenta');
+  } catch (error) { alert(error.message || 'Error quitando el gasto.'); }
 }
 function bizProjectMonth(y,m,extraCars,extraWeekly) {
   const start=new Date(Date.UTC(y,m,1)),end=new Date(Date.UTC(y,m+1,0)),events=bizEventsBetween(start,end),tuesdays=bizTuesdaysInMonth(y,m);
@@ -345,6 +469,7 @@ function applyScopeV4(scope) {
   const managed=scope!=='PERSONAL',nav=document.querySelector('#appShell > .nav'),bizNav=$('businessNav'),shell=$('businessShell');
   if (managed && activeManagedEntityV5 !== scope) {
     activeManagedEntityV5 = scope;
+    if ($('bizExpenseSaveStatus')) $('bizExpenseSaveStatus').textContent = '';
     if ($('bizGlobalStatus')) $('bizGlobalStatus').textContent = '';
     if ($('bizGlobalSync')) $('bizGlobalSync').hidden = true;
   }
@@ -361,13 +486,13 @@ function applyScopeV4(scope) {
 function installBusinessUIV4() {
   if($('businessShell'))return;
   const style=document.createElement('style');
-  style.textContent='.scopeSwitcher{display:flex;align-items:center;gap:8px;margin-left:auto}.scopeSwitcher label{color:#d8d8d8;margin:0}.scopeSwitcher select{min-width:170px;background:#171717;color:#d7b928;border:1px solid #3b2f0c}.businessNav{display:none;gap:7px;overflow:auto;background:#fff;padding:10px 16px;border-bottom:1px solid var(--l)}body.dark .businessNav{background:#000;border-bottom:1px solid #6f590d}.businessView{display:none;margin-top:20px}.bizConfigTable{min-width:980px}.bizAddGrid{display:grid;grid-template-columns:1.2fr .8fr .8fr .7fr .5fr auto;gap:8px;align-items:end}@media(max-width:900px){.headerFlex{flex-wrap:wrap}.scopeSwitcher{order:3;width:100%;margin-left:0}.scopeSwitcher select{flex:1}.bizAddGrid{grid-template-columns:1fr 1fr}}@media(max-width:560px){.bizAddGrid{grid-template-columns:1fr}}';
+  style.textContent='.scopeSwitcher{display:flex;align-items:center;gap:8px;margin-left:auto}.scopeSwitcher label{color:#d8d8d8;margin:0}.scopeSwitcher select{min-width:170px;background:#171717;color:#d7b928;border:1px solid #3b2f0c}.businessNav{display:none;gap:7px;overflow:auto;background:#fff;padding:10px 16px;border-bottom:1px solid var(--l)}body.dark .businessNav{background:#000;border-bottom:1px solid #6f590d}.businessView{display:none;margin-top:20px}.bizConfigTable{min-width:980px}.bizAddGrid{display:grid;grid-template-columns:1.2fr .8fr .8fr .7fr auto;gap:8px;align-items:end}@media(max-width:900px){.headerFlex{flex-wrap:wrap}.scopeSwitcher{order:3;width:100%;margin-left:0}.scopeSwitcher select{flex:1}.bizAddGrid{grid-template-columns:1fr 1fr}}@media(max-width:560px){.bizAddGrid{grid-template-columns:1fr}}';
   document.head.appendChild(style);
   const nav=document.createElement('div');nav.id='businessNav';nav.className='businessNav';
   nav.innerHTML='<button class="dark bizNavBtn" data-biz="bizSemana">Semana actual</button><button class="light bizNavBtn" data-biz="bizHistorial">Historial</button><button class="light bizNavBtn" data-biz="bizGastos" data-admin-only>Gastos y prioridades</button><button class="light bizNavBtn" data-biz="bizProyecciones" data-admin-only>Proyecciones</button>';
   const personalNav=document.querySelector('#appShell > .nav');personalNav.after(nav);
   const wrap=document.querySelector('#appShell > .wrap'),shell=document.createElement('div');shell.id='businessShell';shell.style.display='none';
-  shell.innerHTML='<section id="bizSemana" class="businessView"><div class="card"><div class="weekTop"><button class="light" id="bizPrevWeek">← Semana anterior</button><div style="text-align:center"><h2 style="margin-bottom:2px">Ingresos semanales sociedad</h2><div id="bizWeekLabel" class="status">—</div></div><button class="light" id="bizNextWeek">Semana siguiente →</button></div><div class="weekKpis"><div class="metric">Esperado<b id="bizExpected">₡0</b></div><div class="metric">Recibido<b id="bizReceived">₡0</b></div><div class="metric">Atrasos<b id="bizLate">₡0</b></div><div class="metric">Pendiente<b id="bizPending">₡0</b></div></div><h3>Ingresos de la sociedad</h3><div class="table"><table class="weeklyTable"><thead><tr><th>Estado</th><th>Vehículo</th><th>Fecha esperada</th><th>Esperado</th><th>Recibido</th><th>Pendiente</th><th>Fecha real</th><th>Acción</th></tr></thead><tbody id="bizIncomeBody"></tbody></table></div><div style="margin-top:18px"><h3>Ingresos atrasados</h3><div id="bizLateList" class="lateList"></div></div></div><div class="card" data-admin-only><div class="sectionHead"><div><h2>Distribución de gastos · Sociedad</h2><div class="status">Solo se distribuye dinero realmente recibido por Negocio.</div></div><button class="dark" id="bizGlobalSync" type="button" hidden>Reintentar sincronización</button></div><div class="status" id="bizGlobalStatus" aria-live="polite"></div><div class="weekKpis"><div class="metric">Disponible<b id="bizAllocAvailable">₡0</b></div><div class="metric">Asignado<b id="bizAllocUsed">₡0</b></div><div class="metric">Pendiente por fondear<b id="bizAllocGap">₡0</b></div><div class="metric">Remanente / reinversión<b id="bizAllocRemainder">₡0</b></div></div><div class="table"><table class="expenseTable"><thead><tr><th>Prioridad</th><th>Cuenta</th><th>Necesario</th><th>Asignado</th><th>Falta</th><th>Estado</th></tr></thead><tbody id="bizExpenseBody"></tbody></table></div><div id="cataMamiTransfer" class="note" style="margin-top:14px" hidden><b>Transferencia semanal a Mami</b><div id="cataMamiTransferStatus" aria-live="polite"></div><label for="cataMamiTransferred" style="display:inline-flex;align-items:center;gap:8px;margin-top:6px"><input id="cataMamiTransferred" type="checkbox" style="width:auto;min-width:0;margin:0">Ya transferí</label><div class="miniNote">La confirmación se guarda en este navegador.</div></div></div></section><section id="bizGastos" data-admin-only class="businessView"><div class="card"><div class="sectionHead"><div><h2>Gastos y prioridades · Sociedad</h2><div class="status">Separados completamente de las cuentas personales.</div></div></div><div class="bizAddGrid" style="margin-top:14px"><div><label>Nombre</label><input id="bizNewName" placeholder="Ej. Mantenimiento"></div><div><label>Periodicidad</label><select id="bizNewPeriod"><option value="SEMANAL">Semanal</option><option value="MENSUAL">Mensual</option></select></div><div><label>Monto</label><input id="bizNewAmount" type="number" value="0" step="500"></div><div><label>Prioridad</label><select id="bizNewPriority"><option value="CRITICA">Crítica</option><option value="MEDIA">Media</option><option value="BAJA">Baja</option></select></div><div><label>Orden</label><input id="bizNewOrder" type="number" value="99" min="1"></div><button class="dark" id="bizAddExpense">+ Agregar</button></div><div class="table" style="margin-top:16px"><table class="bizConfigTable"><thead><tr><th>Orden</th><th>Cuenta</th><th>Periodicidad</th><th>Monto</th><th>Prioridad</th><th>Acción</th></tr></thead><tbody id="bizExpenseConfigBody"></tbody></table></div></div></section><section id="bizProyecciones" data-admin-only class="businessView"><div class="card"><div class="sectionHead"><div><h2>Proyecciones · Negocio</h2><div class="status">Solo vehículos y gastos asignados a la sociedad.</div></div></div><div class="toolbar" style="margin-top:12px"><div><label>Vista</label><select id="bizProjectionRange" class="smallselect"><option value="quarter">Trimestre</option><option value="semester">Semestre</option><option value="year" selected>Año</option></select></div><div><label>Simular nuevos carros</label><select id="bizExtraCars" class="smallselect"><option value="0">Sin carros nuevos</option><option value="1">+1 carro</option><option value="2">+2 carros</option><option value="3">+3 carros</option></select></div><div><label>Cuota semanal estimada</label><input id="bizExtraWeekly" class="smallselect" type="number" value="85000" step="5000"></div></div><div class="weekKpis"><div class="metric">Ingresos proyectados<b id="bizProjIncome">₡0</b></div><div class="metric">Gastos proyectados<b id="bizProjExpenses">₡0</b></div><div class="metric">Disponible neto<b id="bizProjNet">₡0</b></div><div class="metric">Impacto carros nuevos<b id="bizProjExtra">₡0</b></div></div><div class="projectionGrid"><div class="card innerCard"><h3>Disponible neto por mes</h3><div id="bizProjectionBars" class="barChart"></div></div><div class="card innerCard"><h3>Escenarios</h3><div id="bizScenarioSummary"></div></div></div><div class="table" style="margin-top:14px"><table class="projectionTable"><thead><tr><th>Periodo</th><th>Ingresos</th><th>Gastos</th><th>Disponible neto</th><th>Neto con escenario</th></tr></thead><tbody id="bizProjectionBody"></tbody></table></div></div></section>';
+  shell.innerHTML='<section id="bizSemana" class="businessView"><div class="card"><div class="weekTop"><button class="light" id="bizPrevWeek">← Semana anterior</button><div style="text-align:center"><h2 style="margin-bottom:2px">Ingresos semanales sociedad</h2><div id="bizWeekLabel" class="status">—</div></div><button class="light" id="bizNextWeek">Semana siguiente →</button></div><div class="weekKpis"><div class="metric">Esperado<b id="bizExpected">₡0</b></div><div class="metric">Recibido<b id="bizReceived">₡0</b></div><div class="metric">Atrasos<b id="bizLate">₡0</b></div><div class="metric">Pendiente<b id="bizPending">₡0</b></div></div><h3>Ingresos de la sociedad</h3><div class="table"><table class="weeklyTable"><thead><tr><th>Estado</th><th>Vehículo</th><th>Fecha esperada</th><th>Esperado</th><th>Recibido</th><th>Pendiente</th><th>Fecha real</th><th>Acción</th></tr></thead><tbody id="bizIncomeBody"></tbody></table></div><div style="margin-top:18px"><h3>Ingresos atrasados</h3><div id="bizLateList" class="lateList"></div></div></div><div class="card" data-admin-only><div class="sectionHead"><div><h2>Distribución de gastos · Sociedad</h2><div class="status">Solo se distribuye dinero realmente recibido por Negocio.</div></div><button class="dark" id="bizGlobalSync" type="button" hidden>Reintentar sincronización</button></div><div class="status" id="bizGlobalStatus" aria-live="polite"></div><div class="weekKpis"><div class="metric">Disponible<b id="bizAllocAvailable">₡0</b></div><div class="metric">Asignado<b id="bizAllocUsed">₡0</b></div><div class="metric">Pendiente por fondear<b id="bizAllocGap">₡0</b></div><div class="metric">Remanente / reinversión<b id="bizAllocRemainder">₡0</b></div></div><div class="table"><table class="expenseTable"><thead><tr><th>Prioridad</th><th>Cuenta</th><th>Necesario</th><th>Asignado</th><th>Falta</th><th>Estado</th></tr></thead><tbody id="bizExpenseBody"></tbody></table></div><div id="cataMamiTransfer" class="note" style="margin-top:14px" hidden><b>Transferencia semanal a Mami</b><div id="cataMamiTransferStatus" aria-live="polite"></div><label for="cataMamiTransferred" style="display:inline-flex;align-items:center;gap:8px;margin-top:6px"><input id="cataMamiTransferred" type="checkbox" style="width:auto;min-width:0;margin:0">Ya transferí</label><div class="miniNote">La confirmación se guarda en este navegador.</div></div></div></section><section id="bizGastos" data-admin-only class="businessView"><div class="card"><div class="sectionHead"><div><h2>Gastos y prioridades · Sociedad</h2><div class="status">Arrastrá las cuentas dentro de su nivel de prioridad y guardá los cambios.</div></div><button id="bizSaveExpenses" type="button" class="dark" disabled>Guardar cambios</button></div><p id="bizExpenseSaveStatus" class="status" role="status"></p><div class="bizAddGrid" style="margin-top:14px"><div><label>Nombre</label><input id="bizNewName" placeholder="Ej. Mantenimiento"></div><div><label>Periodicidad</label><select id="bizNewPeriod"><option value="SEMANAL">Semanal</option><option value="MENSUAL">Mensual</option></select></div><div><label>Monto</label><input id="bizNewAmount" type="number" value="0" step="500"></div><div><label>Prioridad</label><select id="bizNewPriority"><option value="CRITICA">Crítica</option><option value="MEDIA">Media</option><option value="BAJA">Baja</option></select></div><button class="dark" id="bizAddExpense">+ Agregar</button></div><div class="table" style="margin-top:16px"><table class="bizConfigTable"><thead><tr><th>Orden</th><th>Cuenta</th><th>Periodicidad</th><th>Monto</th><th>Prioridad</th><th>Acción</th></tr></thead><tbody id="bizExpenseConfigBody"></tbody></table></div></div></section><section id="bizProyecciones" data-admin-only class="businessView"><div class="card"><div class="sectionHead"><div><h2>Proyecciones · Negocio</h2><div class="status">Solo vehículos y gastos asignados a la sociedad.</div></div></div><div class="toolbar" style="margin-top:12px"><div><label>Vista</label><select id="bizProjectionRange" class="smallselect"><option value="quarter">Trimestre</option><option value="semester">Semestre</option><option value="year" selected>Año</option></select></div><div><label>Simular nuevos carros</label><select id="bizExtraCars" class="smallselect"><option value="0">Sin carros nuevos</option><option value="1">+1 carro</option><option value="2">+2 carros</option><option value="3">+3 carros</option></select></div><div><label>Cuota semanal estimada</label><input id="bizExtraWeekly" class="smallselect" type="number" value="85000" step="5000"></div></div><div class="weekKpis"><div class="metric">Ingresos proyectados<b id="bizProjIncome">₡0</b></div><div class="metric">Gastos proyectados<b id="bizProjExpenses">₡0</b></div><div class="metric">Disponible neto<b id="bizProjNet">₡0</b></div><div class="metric">Impacto carros nuevos<b id="bizProjExtra">₡0</b></div></div><div class="projectionGrid"><div class="card innerCard"><h3>Disponible neto por mes</h3><div id="bizProjectionBars" class="barChart"></div></div><div class="card innerCard"><h3>Escenarios</h3><div id="bizScenarioSummary"></div></div></div><div class="table" style="margin-top:14px"><table class="projectionTable"><thead><tr><th>Periodo</th><th>Ingresos</th><th>Gastos</th><th>Disponible neto</th><th>Neto con escenario</th></tr></thead><tbody id="bizProjectionBody"></tbody></table></div></div></section>';
   shell.insertAdjacentHTML('beforeend', '<section id="bizHistorial" class="businessView"><div class="card"><h2>Historial de abonos</h2><div class="table"><table class="historyTable"><thead><tr><th>Vehículo</th><th>Fecha de actualización</th><th>Fecha de cuota pagada</th><th>Monto pagado</th><th>Acción</th></tr></thead><tbody id="bizMovementHistory"></tbody></table></div><button id="bizMoreMovements" class="light" style="margin-top:12px" type="button">Cargar 10 más</button></div></section>');
   wrap.appendChild(shell);
   $('bizMoreMovements').onclick=()=>{movementHistoryLimit+=10;renderManagedHistoryV5();};
@@ -375,6 +500,7 @@ function installBusinessUIV4() {
   $('bizPrevWeek').onclick=function(){businessWeekOffset--;renderBusinessWeek();};
   $('bizNextWeek').onclick=function(){businessWeekOffset++;renderBusinessWeek();};
   $('bizAddExpense').onclick=createBusinessExpenseV4;
+  $('bizSaveExpenses').onclick=saveManagedExpenses;
   $('bizGlobalSync').onclick=syncManagedGlobalV5;
   ['bizProjectionRange','bizExtraCars','bizExtraWeekly'].forEach(function(id){$(id).addEventListener('change',renderBusinessProjection);});
   document.querySelectorAll('.navbtn').forEach(function(b){b.addEventListener('click',function(){lastPersonalView=b.dataset.v||lastPersonalView;});});
@@ -390,6 +516,5 @@ renderAll=function(){renderAllBeforeBusinessV4();renderBusinessAll();};
 window.renderAll=renderAll;
 document.addEventListener('DOMContentLoaded',installBusinessUIV4);
 window.openBusinessPaymentV4=openBusinessPaymentV4;
-window.saveBusinessExpenseV4=saveBusinessExpenseV4;
 window.deleteBusinessExpenseV4=deleteBusinessExpenseV4;
 window.renderBusinessWeek=renderBusinessWeek;
