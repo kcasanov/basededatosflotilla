@@ -91,10 +91,11 @@ function syncCentralCurrentWeekSafe_(device, weekDate) {
   }
 }
 
-function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld) {
+function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld, providedModel) {
   weekDate = ymd_(weekDate) || centralCurrentTuesday_();
   if (!globalSyncReady_()) return {ok:true, disabled:true, weekDate:weekDate, message:'Aportes al archivo global desactivados.'};
-  if (!['casa','omoda','coopealianza','u','seguros'].includes(String(onlyAccount || ''))) {
+  var requestedAccounts = Array.isArray(onlyAccount) ? onlyAccount : [onlyAccount];
+  if (!requestedAccounts.length || requestedAccounts.some(id => !['casa','omoda','coopealianza','u','seguros'].includes(id))) {
     return {ok:false, weekDate:weekDate, message:'Falta seleccionar una cuenta para sincronizar.'};
   }
 
@@ -109,10 +110,10 @@ function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld)
     if (!lock.tryLock(5000)) return {ok:false, busy:true, weekDate:weekDate, message:'Ya hay otra sincronización en proceso.'};
   }
   try {
-    var model = centralBuildWeekModel_(weekDate);
+    var model = providedModel || centralBuildWeekModel_(weekDate);
     var mappings = centralActiveMappings_();
     var desired = centralDesiredItems_(model, mappings).filter(function(item) {
-      return !onlyAccount || item.cuentaId === onlyAccount;
+      return requestedAccounts.includes(item.cuentaId);
     });
     if (!desired.length) return centralSummarizeResult_({ok:true, configured:true, weekDate:weekDate, results:[]});
 
@@ -136,7 +137,7 @@ function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld)
         ? num_(prior.SyncedAmount)
         : centralGlobalSyncedAmount_(weekDate, item.syncKey, centralId);
       var delta = centralRound_(desiredAmount - syncedBefore);
-      if (!pending && Math.abs(delta) < 0.01) {
+      if (!pending && (Math.abs(delta) < 0.01 || (providedModel && delta < 0))) {
         results.push({syncKey:item.syncKey, centralAccountId:centralId, desiredAmount:desiredAmount, delta:0, status:'SIN_CAMBIOS'});
         return;
       }
@@ -335,8 +336,13 @@ function centralSummarizeResult_(result) {
   return result;
 }
 
-function centralBuildWeekModel_(weekDate) {
-  var ss = SpreadsheetApp.openById(mainSpreadsheetId_());
+function centralBuildWeekModel_(weekDate, ss, sources, review) {
+  ss = ss || SpreadsheetApp.openById(mainSpreadsheetId_());
+  if (!sources || !review) {
+    const history = ss.getSheetByName('Historial').getDataRange().getValues().slice(1);
+    sources = collectionPaymentSources_(history);
+    review = collectionCentralReview_(history);
+  }
   // Las cuentas de Personal se fondean desde ingresos de vehículos de Personal.
   var vehicles = sheetObjects_(ss.getSheetByName('Vehiculos')).filter(function(v) {
     var op = String(v.OperacionEstado || 'ACTIVO').toUpperCase();
@@ -351,9 +357,8 @@ function centralBuildWeekModel_(weekDate) {
   var plans = plansWithExternalSchedule_(vehicles,sheetObjects_(ss.getSheetByName('Plan_Pagos')));
   var rows = centralScheduledRows_(vehicles, plans, weekDate, true, readQuotaAdjustments_(ss));
 
-  rows.forEach(function(r) { r.received = sumReceived_(ss, r.vehicleId, r.date); });
   var personalPayments = sheetObjects_(ss.getSheetByName('Pagos_Reales')).filter(function(p) {
-    return !!personalVehicleIds[String(p.VehicleID || '')];
+    return !!personalVehicleIds[String(p.VehicleID || '')] && paymentEligibleForCentral_(p,sources,review);
   });
   var cash = centralCashAllocationForWeek_(personalPayments, weekDate);
   var available = cash.operational;
@@ -390,8 +395,10 @@ function centralBuildWeekModel_(weekDate) {
     var br = priorityRank[b.priority] == null ? 2 : priorityRank[b.priority];
     return ar - br || a.order - b.order;
   });
-  var remaining = available;
+  var remaining = available, threshold = 0;
   regular.forEach(function(a) {
+    threshold += a.need;
+    a.fundingThreshold = threshold;
     a.assigned = Math.min(a.need, remaining);
     remaining -= a.assigned;
   });
@@ -401,8 +408,32 @@ function centralBuildWeekModel_(weekDate) {
     rem.assigned = Math.max(0, remaining + cash.debtRecovery);
   }
 
-  return {weekDate:weekDate, rows:rows, accounts:accounts, available:cash.total, operationalAvailable:cash.operational, debtRecovery:cash.debtRecovery};
+  return {weekDate:weekDate, rows:rows, accounts:accounts, payments:personalPayments, available:cash.total, operationalAvailable:cash.operational, debtRecovery:cash.debtRecovery};
 }
+function syncConfirmedPersonalCollections_(main, week, ids, sources, review, actor) {
+  if (!globalSyncReady_()) return {ok:false,message:'Los aportes al archivo global están desactivados.'};
+  const model = centralBuildWeekModel_(week,main,sources,review);
+  const selected = new Set(ids);
+  const accounts = model.accounts.filter(account => centralFullyFunded_(account) &&
+    ['casa','omoda','coopealianza','u','seguros'].includes(account.id));
+  let available = 0;
+  const funded = new Set();
+  model.payments.slice().sort((a,b) => managedGlobalRegisteredAt_(a)-managedGlobalRegisteredAt_(b)).forEach(payment => {
+    const {weekDate,debtRecovery} = centralPaymentDistribution_(payment.FechaProgramada,payment.FechaReal||payment.CreatedAt);
+    if (weekDate !== week || debtRecovery) return;
+    const before = available;
+    available += num_(payment.MontoRecibido);
+    if (!selected.has(String(payment.PagoID))) return;
+    accounts.forEach(account => {
+      if (Math.min(available,account.fundingThreshold) - Math.max(before,account.fundingThreshold-account.need) > .005) {
+        funded.add(account.id);
+      }
+    });
+  });
+  if (!funded.size) return {ok:true,message:'Confirmado. Estos cobros no completan un aporte vinculado para esta semana.'};
+  return syncCentralCurrentWeek_(actor,week,[...funded],true,model);
+}
+
 function centralPreviousCalendarMonthDate_(date) {
   var d = new Date(date);
   var firstTarget = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1));
@@ -1021,8 +1052,10 @@ function managedGlobalSync_(main, entity, weeks, settings) {
   names.set('__sin_asignar', 'Sin asignar');
   const mappings = managedGlobalDestinations_(main, entity);
   const cashByWeek = new Map();
+  const history = main.getSheetByName('Historial').getDataRange().getValues().slice(1);
+  const sources = collectionPaymentSources_(history), review = collectionCentralReview_(history);
   sheetObjects_(main.getSheetByName('Pagos_Reales')).forEach(p => {
-    if (!ids.has(String(p.VehicleID))) return;
+    if (!ids.has(String(p.VehicleID)) || !paymentEligibleForCentral_(p,sources,review)) return;
     const allocation = centralPaymentDistribution_(p.FechaProgramada, p.FechaReal || p.CreatedAt);
     if (!allocation.weekDate) return;
     const cash = cashByWeek.get(allocation.weekDate) || {
