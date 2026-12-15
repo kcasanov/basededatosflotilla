@@ -1284,8 +1284,6 @@ window.saveExpenseConfigV31 = saveExpenseConfigV31;
   window.refreshPlanInBackgroundV34 = refreshPlanInBackgroundV34;
 })();
 
-const COLLECTIONS_REVIEWED_KEY = 'flotilla_collections_reviewed_through';
-
 function collectionPersonalFundingV3(movements) {
   const byWeek=new Map();
   for (const movement of movements) {
@@ -1313,13 +1311,14 @@ function collectionPersonalFundingV3(movements) {
 function renderCollectionsActivityV3() {
   const card=$('collectionsActivity');
   if (!card || isCollectionsRole()) return;
-  const reviewed=Number(localStorage.getItem(COLLECTIONS_REVIEWED_KEY))||0, movements=[];
+  const movements=[];
   const vehicles=new Map(contractVehicles.map(v=>[v.id,v]));
   for (const [key,state] of Object.entries(paymentState)) {
     const [vehicleId,scheduled]=key.split('|'), vehicle=vehicles.get(vehicleId);
     for (const movement of state.movements||[]) {
-      const registered=Date.parse(movement.collectionSource?.registeredAt);
-      if (registered>reviewed) movements.push({...movement,registered,scheduled,vehicle:vehicle?.name||vehicleId,
+      const source=movement.collectionSource;
+      if (!source || source.centralStatus==='sent' || !movement.pagoId) continue;
+      movements.push({...movement,registered:Date.parse(source.registeredAt),scheduled,vehicle:vehicle?.name||vehicleId,
         entity:vehicle?.entity||'',paid:state.status==='PAGADO'});
     }
   }
@@ -1330,16 +1329,72 @@ function renderCollectionsActivityV3() {
   const entities={PERSONAL:'Personal',CATA:'Cata',NEGOCIO:'Sociedad'};
   const total=movements.reduce((sum,item)=>sum+item.amount,0);
   $('collectionsActivityBody').innerHTML='<p><strong>'+money(total)+'</strong> en '+movements.length+' movimiento'+(movements.length===1?'':'s')+'</p>'+
-    '<div class="table"><table><thead><tr><th>Vehículo</th><th>Cuota</th><th>Recibido</th><th>Monto</th><th>Estado actual</th></tr></thead><tbody>'+
+    '<div class="table"><table><thead><tr><th>Vehículo</th><th>Cuota</th><th>Recibido</th><th>Monto</th><th>Estado de la cuota</th><th>Archivo de cuentas</th></tr></thead><tbody>'+
     movements.map(item=>'<tr><td>'+escapeHtmlV3(item.vehicle)+' · '+(entities[item.entity]||'')+'</td><td>'+fmtShort(item.scheduled)+
-      '</td><td>'+fmtShort(item.date)+'</td><td>'+money(item.amount)+'</td><td>'+(item.paid?'Pagado':'Parcial')+'</td></tr>').join('')+'</tbody></table></div>'+
+      '</td><td>'+fmtShort(item.date)+'</td><td>'+money(item.amount)+'</td><td>'+(item.paid?'Pagado':'Parcial')+'</td><td>'+
+      (item.collectionSource.centralStatus==='confirmed'?'Envío pendiente':'Por confirmar')+'</td></tr>').join('')+'</tbody></table></div>'+
     (funding.length ? '<h3>Aportes a gastos personales en Flotilla</h3><div class="table"><table><thead><tr><th>Semana</th><th>Cuenta</th><th>Aporte</th><th>Estado actual</th></tr></thead><tbody>'+
       funding.map(item=>'<tr><td>'+fmtShort(item.week)+'</td><td>'+escapeHtmlV3(item.name)+'</td><td>'+money(item.added)+'</td><td>'+item.status+'</td></tr>').join('')+
       '</tbody></table></div>' : '');
-  $('collectionsActivityRead').onclick=()=>{
-    localStorage.setItem(COLLECTIONS_REVIEWED_KEY,String(movements[0].registered));
-    card.hidden=true;
-  };
+  const button=$('collectionsActivityRead');
+  button.textContent=movements.every(item=>item.collectionSource.centralStatus==='confirmed')
+    ? 'Reintentar envío' : 'Confirmar y enviar';
+  button.disabled=collectionsCentralSending;
+  button.hidden=false;
+  button.onclick=()=>sendReviewedCollections(movements,entities);
+}
+
+let collectionsCentralSending = false;
+
+async function sendReviewedCollections(movements, entities) {
+  if (collectionsCentralSending) return;
+  collectionsCentralSending = true;
+  const button=$('collectionsActivityRead'), status=$('collectionsActivityStatus');
+  button.disabled=true;
+  status.textContent='';
+  const progress=startSaveProgress('Confirmando cobros');
+  const groups=new Map(), errors=[];
+  let completed=0;
+  try {
+    for (const movement of movements) {
+      const {week}=paymentDistributionForMovement(movement.scheduled,movement.date);
+      const key=movement.entity+'|'+week;
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(movement.pagoId);
+    }
+    for (const [key,ids] of groups) {
+      const [entity,week]=key.split('|');
+      const label=(entities[entity]||'Cobros')+' · '+fmtShort(week);
+      progress.step('Actualizando el archivo de cuentas · '+label+'…');
+      for (let offset=0;offset<ids.length;offset+=150) {
+        const paymentIds=ids.slice(offset,offset+150);
+        try {
+          const result=await backend('confirmCollectionsCentral',{
+            sessionToken:sessionStorage.getItem(SESSION_KEY),paymentIds
+          });
+          if (!result?.ok || !result.sent) throw new Error(result?.message || 'Quedó pendiente el envío.');
+          completed+=paymentIds.length;
+        } catch (error) {
+          errors.push(label+' · '+(error.message||'Quedó pendiente el envío.'));
+        }
+      }
+    }
+    progress.step();
+    await loadProductionData();
+    renderAll();
+  } catch (error) {
+    errors.push('Recargá Flotilla para ver el estado actualizado.');
+  } finally {
+    collectionsCentralSending=false;
+    button.disabled=false;
+    progress.finish();
+  }
+  if (errors.length) status.textContent=errors.join(' ');
+  else if (completed && $('collectionsActivity').hidden) {
+    $('collectionsActivity').hidden=false;
+    $('collectionsActivityBody').textContent='Se procesaron '+completed+' movimiento'+(completed===1?'':'s')+' para el archivo de cuentas.';
+    button.hidden=true;
+  }
 }
 
 let movementHistoryLimit = 10;
