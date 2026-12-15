@@ -68,6 +68,7 @@ function doPost(e) {
       case 'editDannyQuota': result = protected_(body, editDannyQuota_); break;
       case 'syncCentral': result = {ok:true,disabled:true,message:'Sincronización pausada.'}; break;
       case 'syncGlobalAccount': result = protected_(body, syncCentralAction_); break;
+      case 'confirmCollectionsCentral': result = protected_(body, confirmCollectionsCentral_); break;
       case 'getGlobalFundingStatus': result = protected_(body, globalFundingStatusAction_); break;
       case 'syncManagedGlobal': result = protected_(body, managedGlobalAction_); break;
       default: result = {ok:false, message:'Acción no válida'};
@@ -375,7 +376,7 @@ function protected_(body, handler) {
     }
   };
   const mutations=['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota',
-    'updateAccount','updateManagedExpenses','setCataEnvelope','createAccount','deleteAccount','syncManagedGlobal','rotateCollectionsAccess','revokeCollectionsAccess'];
+    'updateAccount','updateManagedExpenses','setCataEnvelope','createAccount','deleteAccount','syncManagedGlobal','confirmCollectionsCentral','rotateCollectionsAccess','revokeCollectionsAccess'];
   if (!mutations.includes(action)) return invoke();
   const lock=LockService.getScriptLock();
   if (!lock.tryLock(10000)) return {ok:false,message:'Otro movimiento está en curso. Reintentá.'};
@@ -427,16 +428,103 @@ function collectionPaymentSources_(history) {
     if (!Number.isFinite(date.getTime())) continue;
     const registeredAt=date.toISOString();
     if (action==='ADD_PAYMENT' && wasCollections) {
-      sources.set(String(reference),{actor:String(actor),registeredAt});
+      sources.set(String(reference),{actor:String(actor),registeredAt,requiresApproval:payload.requiresCentralApproval===true});
     }
     if (action==='SAVE_WEEK' && Array.isArray(payload.allocations)) {
       payload.allocations.forEach(allocation=>{
-        const source=allocation.collectionSource || (wasCollections ? {actor:String(actor),registeredAt} : null);
+        const source=allocation.collectionSource || (wasCollections ? {actor:String(actor),registeredAt,requiresApproval:payload.requiresCentralApproval===true} : null);
         if (allocation.pagoId && source) sources.set(String(allocation.pagoId),source);
       });
     }
   }
   return sources;
+}
+
+function collectionCentralReview_(history) {
+  const review = new Map();
+  for (const [,,,reference,action,detail] of history) {
+    if (!['COLLECTIONS_CENTRAL_CONFIRMED','COLLECTIONS_CENTRAL_SENT','ADJUST_WEEK_QUOTA','SAVE_WEEK'].includes(action)) continue;
+    const payload = parseUberAudit_(detail);
+    if (!payload) continue;
+    if (action === 'COLLECTIONS_CENTRAL_CONFIRMED' || action === 'COLLECTIONS_CENTRAL_SENT') {
+      for (const id of payload.paymentIds || []) {
+        if (action === 'COLLECTIONS_CENTRAL_SENT') review.set(id,'sent');
+        else if (!review.has(id)) review.set(id,'confirmed');
+      }
+    } else {
+      const replacements = action === 'SAVE_WEEK' ? payload.allocations || [] :
+        [{previousPaymentId:payload.previousPaymentId,pagoId:payload.paymentId}];
+      for (const item of replacements) {
+        const prior = review.get(String(item.previousPaymentId || ''));
+        if (prior && item.pagoId) review.set(String(item.pagoId),prior);
+      }
+    }
+  }
+  return review;
+}
+
+function paymentEligibleForCentral_(payment, sources, review) {
+  const id = String(payment.PagoID);
+  return !sources.get(id)?.requiresApproval || review.has(id);
+}
+
+function confirmCollectionsCentral_(body, actor) {
+  const ids = body.paymentIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 150 ||
+      ids.some(id => typeof id !== 'string' || !id || id.length > 100)) {
+    return {ok:false,message:'Seleccioná los movimientos de cobros que querés confirmar.'};
+  }
+
+  const main = SpreadsheetApp.openById(mainSpreadsheetId_());
+  const historySheet = main.getSheetByName('Historial');
+  const history = historySheet.getDataRange().getValues().slice(1);
+  const sources = collectionPaymentSources_(history);
+  const review = collectionCentralReview_(history);
+  const payments = new Map(sheetObjects_(main.getSheetByName('Pagos_Reales')).map(payment => [String(payment.PagoID),payment]));
+  const vehicles = new Map(sheetObjects_(main.getSheetByName('Vehiculos')).map(vehicle => [String(vehicle.VehicleID),vehicle]));
+  const pending = [...new Set(ids)].filter(id => review.get(id) !== 'sent');
+  if (!pending.length) return {ok:true,sent:true};
+
+  const groups = new Set();
+  for (const id of pending) {
+    const payment = payments.get(id);
+    if (!payment || !sources.has(id)) {
+      return {ok:false,message:'Un cobro cambió o fue reversado. Recargá para revisar los movimientos vigentes.'};
+    }
+    const vehicle = vehicles.get(String(payment.VehicleID));
+    const entity = vehicle && String(vehicle.Entidad || 'PERSONAL').toUpperCase();
+    const week = managedGlobalWeek_(payment);
+    if (!['PERSONAL','CATA','NEGOCIO'].includes(entity) || !week) {
+      return {ok:false,message:'Un cobro carece de entidad o semana de distribución.'};
+    }
+    groups.add(entity+'|'+week);
+  }
+  if (groups.size !== 1) return {ok:false,message:'Confirmá juntos los cobros de una misma entidad y semana.'};
+  const [entity,week] = [...groups][0].split('|');
+  const writeReview = (action,paymentIds) => {
+    appendFlotillaHistory_(historySheet,'CENTRAL_SYNC',entity+'|'+week,action,{paymentIds},actor);
+    SpreadsheetApp.flush();
+  };
+  const newlyConfirmed = pending.filter(id => !review.has(id));
+  if (newlyConfirmed.length) {
+    writeReview('COLLECTIONS_CENTRAL_CONFIRMED',newlyConfirmed);
+    newlyConfirmed.forEach(id => review.set(id,'confirmed'));
+  }
+
+  try {
+    const result = entity === 'PERSONAL'
+      ? syncConfirmedPersonalCollections_(main,week,pending,sources,review,actor)
+      : managedGlobalSyncSafe_(main,entity,[week],Math.min(...pending.map(id => managedGlobalRegisteredAt_(payments.get(id)))) || Date.now());
+    const error = result?.results?.find(row => row.error)?.error || result?.detail;
+    if (!result?.ok || error || result.disabled || result.skipped) {
+      return {ok:true,sent:false,message:error || result?.message || 'Quedó pendiente el envío al archivo de cuentas.'};
+    }
+    writeReview('COLLECTIONS_CENTRAL_SENT',pending);
+    return {ok:true,sent:true,
+      message:result.message || 'Movimientos confirmados en el archivo de cuentas.'};
+  } catch (error) {
+    return {ok:true,sent:false,message:String(error.message || error)};
+  }
 }
 
 function bootstrap_(body, actor, session) {
@@ -456,9 +544,10 @@ function bootstrap_(body, actor, session) {
     data.cataEnvelopes = cataEnvelopeRows_(ss.getSheetByName(CATA_ENVELOPE_SHEET_))
       .map(({week,accountId,cents}) => ({week,accountId,cents}));
     const sources=collectionPaymentSources_(history);
+    const review=collectionCentralReview_(history);
     data.payments.forEach(payment=>{
       const source=sources.get(String(payment.PagoID));
-      if (source) payment.collectionSource=source;
+      if (source) payment.collectionSource={...source, centralStatus:review.get(String(payment.PagoID)) || 'awaiting'};
     });
     return data;
   }
@@ -518,7 +607,7 @@ function markPayment_(body,device,session){
       }
       const totalReceived = sumReceived_(ss, vehicleId, date);
       const pending = Math.max(0, num_(existing.MontoEsperado) - totalReceived);
-      const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
+      const globalDistribution = collections ? null : managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
         [managedGlobalWeek_(existing)], managedGlobalRegisteredAt_(existing) || startedAt);
       return {ok:true,pagoId:paymentId,amountApplied:num_(existing.MontoRecibido),totalReceived,
         pending:pending > PAYMENT_TOLERANCE_CRC_ ? pending : 0,status:String(existing.Estado),globalDistribution};
@@ -559,10 +648,16 @@ function markPayment_(body,device,session){
   const already=sumReceived_(ss,vehicleId,date),remaining=expected>0?Math.max(0,expected-already):requested;
   if(expected>0&&remaining<=PAYMENT_TOLERANCE_CRC_)return{ok:false,message:'Esta cuota ya está completamente pagada.'};
   const amount=expected>0?Math.min(requested,remaining):requested,now=new Date(),pagoId=paymentId||Utilities.getUuid(),after=already+amount,state=expected>0&&after>=expected-PAYMENT_TOLERANCE_CRC_?'PAGADO':'PARCIAL';
+  const audit = {vehicleId,amount,requested,origin:body.origen||'MANUAL',collections,requiresCentralApproval:collections};
+  if (collections) {
+    // Persist the approval gate before exposing the payment to any Central sync.
+    appendFlotillaHistory_(ss.getSheetByName('Historial'),'PAGO',pagoId,'ADD_PAYMENT',audit,device);
+    SpreadsheetApp.flush();
+  }
   sh.appendRow([pagoId,body.planId||'',vehicleId,date,body.fechaReal||Utilities.formatDate(now,TZ,'yyyy-MM-dd'),expected,amount,state,body.nota||'',now,now,body.origen||'MANUAL',body.uberSemanaId||'']);
   syncLegacyStatusForPayment_(vehicleId,date,expected);
-  log_('PAGO',pagoId,'ADD_PAYMENT',JSON.stringify({vehicleId:vehicleId,amount:amount,requested:requested,origin:body.origen||'MANUAL',collections}),device);
-  const globalDistribution = managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
+  if (!collections) log_('PAGO',pagoId,'ADD_PAYMENT',JSON.stringify(audit),device);
+  const globalDistribution = collections ? null : managedGlobalSyncSafe_(ss, managedEntity_(vehicle),
     [managedGlobalWeek_({FechaProgramada:date, FechaReal:body.fechaReal, CreatedAt:now})], startedAt);
   return{ok:true,pagoId:pagoId,amountApplied:amount,totalReceived:after,pending:expected>0&&expected-after>PAYMENT_TOLERANCE_CRC_?Math.max(0,expected-after):0,status:state,globalDistribution};
 }
@@ -1353,6 +1448,7 @@ function saveUberWeek_(body,device,session){
     }
   }
   const collectionSources=collectionPaymentSources_(history);
+  const centralReview=collectionCentralReview_(history);
   const backups=['Pagos_Reales','Uber_Semanas','Historial'].map(name=>backupSheet_(main.getSheetByName(name)));
   const box=tab.getRange('B2:B5'),boxValues=box.getValues();
   const layout=legacyQuotaLayout_(tab);
@@ -1369,7 +1465,8 @@ function saveUberWeek_(body,device,session){
       if(!replay.ok)throw new Error(replay.message);
     });
     closeUberWeeks_(main,vehicleId);
-    if (entity) {
+    const replacesSynced = originalPayments.some(payment => paymentEligibleForCentral_(payment, collectionSources, centralReview));
+    if (entity && (!collections || replacesSynced)) {
       const weeks = originalPayments.concat(affectedPayments()).map(managedGlobalWeek_);
       result.globalDistribution = managedGlobalSyncSafe_(main, entity, weeks, startedAt);
     }
@@ -1428,14 +1525,21 @@ function saveUberWeekCore_(body,device,originalPayments,collections,collectionSo
     paymentSheet.appendRow([pagoId,o.planId||vehicleId+'|'+o.date,vehicleId,o.date,receivedDate,num_(o.amount),use,status,'Aplicado automáticamente desde Uber',createdAt,now,'UBER',uberId]);
     const original=originalPayments.find(p=>ymd_(p.FechaProgramada)===o.date);
     const collectionSource=collections ? null : collectionSources.get(String(original?.PagoID||''));
-    allocations.push({date:o.date,week:o.week,amount:use,status,pagoId,collectionSource}); available-=use;
+    const previousPaymentId = !collections && collectionSource && quotaCents_(num_(original.MontoRecibido)) === quotaCents_(use)
+      ? String(original.PagoID) : undefined;
+    allocations.push({date:o.date,week:o.week,amount:use,status,pagoId,collectionSource,previousPaymentId}); available-=use;
   });
 
   // Cliente solo ve Pagado o Pendiente. Parcial permanece Pendiente.
   obligations.filter(o=>pendingStatus_(o.legacyState)||allocations.some(a=>a.date===o.date)).forEach(o=>syncLegacyStatusForPayment_(vehicleId,o.date,num_(o.amount)));
   const targetReceived=sumReceived_(main,vehicleId,targetDate),targetState=!pendingStatus_(target.legacyState)||targetReceived>=quota-PAYMENT_TOLERANCE_CRC_?'PAGADA':targetDate<operationalTuesday_()?'CERRADA_PENDIENTE':'PENDIENTE';
   upsertUberWeek_(main,[uberId,vehicleId,tab,week,targetDate,gains,returns,adjust,carryIn,reimbursements,cash,quota,saldoSemana,rawAvailable,targetState,String(body.ocrTexto||''),now,now]);
-  log_('UBER',uberId,'SAVE_WEEK',JSON.stringify({vehicleId:vehicleId,date:targetDate,rawAvailable:rawAvailable,carryIn:carryIn,allocations:allocations,unapplied:available,collections,requestId:collections?body.requestId:undefined}),device);
+  const audit = {vehicleId,date:targetDate,rawAvailable,carryIn,allocations,unapplied:available,
+    collections,requiresCentralApproval:collections,requestId:collections?body.requestId:undefined};
+  if (collections || allocations.some(item => item.collectionSource)) {
+    appendFlotillaHistory_(main.getSheetByName('Historial'),'UBER',uberId,'SAVE_WEEK',audit,device);
+    SpreadsheetApp.flush();
+  } else log_('UBER',uberId,'SAVE_WEEK',JSON.stringify(audit),device);
   return{ok:true,uberSemanaId:uberId,week:week,carryIn:carryIn,reimbursementsTotal:reimbursements,saldoSemana:saldoSemana,rawAvailable:rawAvailable,allocations:allocations,unapplied:available,targetReceived:targetReceived,targetPending:targetState==='PAGADA'||quota-targetReceived<=PAYMENT_TOLERANCE_CRC_?0:Math.max(0,quota-targetReceived),targetState:targetState};
 }
 function removeUberRun_(main,uberId,updatePlan=true){
@@ -1608,6 +1712,10 @@ function sheetObjects_(sheet){
   if(!sheet)return[]; const values=sheet.getDataRange().getValues(); if(values.length<2)return[]; const headers=values[0].map(String);
   return values.slice(1).filter(row=>row.some(v=>v!=='')).map(row=>{const o={};headers.forEach((h,i)=>o[h]=row[i]);return o;});
 }
+function appendFlotillaHistory_(sheet, entity, reference, action, payload, actor) {
+  sheet.appendRow([Utilities.getUuid(),new Date(),entity,reference,action,JSON.stringify(payload),actor,'AppsScript']);
+}
+
 function log_(entity,entityId,action,detail,user){
   try{const sh=SpreadsheetApp.openById(mainSpreadsheetId_()).getSheetByName('Historial');sh.appendRow([Utilities.getUuid(),new Date(),entity,entityId,action,detail,user||'system','AppsScript']);}catch(e){}
 }
