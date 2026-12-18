@@ -726,13 +726,8 @@ async function saveAllExpensesLocal() {
         ) {
           state = '⚪ No corresponde esta semana';
 
-        } else if (
-          (e.id === 'pago_deudas' ||
-           e.name === 'Pago de deudas') &&
-          incoming > 0
-        ) {
-          state = '🟡 Pendiente de completar';
-
+        } else if (e.id === 'pago_deudas') {
+          state = loanAllocationState(assigned, gap);
         } else if (falta <= 0.01) {
           state = '🟢 Completa';
 
@@ -754,7 +749,7 @@ async function saveAllExpensesLocal() {
               </span>
             </td>
 
-            <td>${escapeHtmlV3(e.name)}</td>
+            <td>${escapeHtmlV3(e.name)}${e.id === "pago_deudas" && isoDate(weekDate()) >= "2026-12-15" ? "<br><small>Destino · Golpes Préstamo</small>" : ""}</td>
             <td>${money(need)}</td>
             <td>${money(assigned)}</td>
             <td>${money(falta)}</td>

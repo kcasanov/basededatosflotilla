@@ -566,11 +566,12 @@ function centralFundingSnapshot(tuesday = operationalTuesday()) {
   const cash = cashAllocationForWeek(tuesday);
   const expenses = allocateExpenses(currentExpenses(rows, tuesday), cash.operational, cash.debtRecovery);
   return Object.fromEntries(expenses
-    .filter(e => ['casa','omoda','coopealianza','u','seguros'].includes(e.id))
+    .filter(e => ['casa','omoda','coopealianza','u','seguros'].includes(e.id) ||
+      (e.id === 'pago_deudas' && isoDate(tuesday) >= '2026-12-15'))
     .map(e => [e.id, {
       name:e.name,
       ready:e.need > .005 && e.assigned >= e.need - .005,
-      amount:Math.ceil(Math.max(0,e.need) / 500) * 500
+      amount:e.id === 'pago_deudas' ? Math.round(e.assigned*100)/100 : Math.ceil(Math.max(0,e.need) / 500) * 500
     }]));
 }
 function readLocalGlobalFundingPending() {
@@ -745,16 +746,28 @@ async function offerCentralFunding(before, tuesday = operationalTuesday()) {
   if (typeof backendCapabilities === 'undefined' || !backendCapabilities.globalAccountSyncReady) return;
   const after = centralFundingSnapshot(tuesday);
   const newlyReady = Object.entries(after).filter(([cuentaId, account]) =>
-    account.ready && !before?.[cuentaId]?.ready
+    account.ready && (!before?.[cuentaId]?.ready || (cuentaId === 'pago_deudas' && account.amount > before[cuentaId].amount + .005))
   );
   newlyReady.forEach(([cuentaId, account]) =>
     rememberGlobalFundingPending(cuentaId, tuesday, account)
   );
   if (isoDate(weekDate()) === isoDate(tuesday)) renderWeek();
   for (const [cuentaId, account] of newlyReady) {
-    await applyGlobalFundingAccount(cuentaId, account, tuesday, true);
+    await applyGlobalFundingAccount(cuentaId, account, tuesday, cuentaId !== 'pago_deudas');
   }
   await refreshGlobalFundingStatus(tuesday, true);
+}
+function loanAllocationState(assigned, gap) {
+  const week = isoDate(weekDate());
+  if (assigned < .005) return gap > .005 ? '⚪ Primero se cubren los gastos' : 'Sin excedente';
+  if (week < '2026-12-15') return 'Asignado · anterior al inicio';
+  const item = globalFundingStatusByWeek[week]?.items?.find(x => x.cuentaId === 'pago_deudas');
+  if (item && Math.abs(item.appliedAmount - assigned) < .005) {
+    return '🟢 Completa · Abonado<small style="display:block">Saldo global: ' + money(item.currentBalance) + '</small>';
+  }
+  if (item?.pending) return '🟡 Pendiente de abonar ' + money(item.desiredAmount-item.appliedAmount) +
+    '<br><button class="light miniBtn" onclick="retryGlobalFunding(\'pago_deudas\')">Reintentar abono</button>';
+  return 'Por verificar en Central<br><button class="light miniBtn" onclick="refreshGlobalFundingStatus(weekDate(),true)">Verificar saldo</button>';
 }
 function renderExpenseAllocation(expenses, available) {
   const used = expenses.reduce((s, e) => s + e.assigned, 0);
@@ -774,7 +787,7 @@ function renderExpenseAllocation(expenses, available) {
   $('expenseBody').innerHTML = visibleExpenses.map(e => {
     const falta = Math.max(0, e.need - e.assigned);
     let state = falta <= .01 ? '🟢 Completa' : e.assigned > 0 ? '🟡 Parcial' : (e.priority === 'critical' ? '🔴 Pendiente' : '⚪ Pendiente');
-    if ((e.id === 'pago_deudas' || e.name === 'Pago de deudas') && incoming > 0) state = '🟡 Pendiente de completar';
+    if (e.id === 'pago_deudas') state = loanAllocationState(e.assigned, gap);
     if (falta > .01) clearGlobalFundingPending(e.id, weekDate());
     const globalPending = falta <= .01 ? pendingGlobalFundingItem(e.id) : null;
     const globalButton = globalPending

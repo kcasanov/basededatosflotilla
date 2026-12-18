@@ -37,7 +37,7 @@ function syncCentralCurrentWeekNow() {
 function syncCentralAction_(body, device) {
   var weekDate = ymd_(body.weekDate) || centralCurrentTuesday_();
   var cuentaId = String(body.cuentaId || '').trim();
-  if (!['casa','omoda','coopealianza','u','seguros'].includes(cuentaId)) {
+  if (!['casa','omoda','coopealianza','u','seguros','pago_deudas'].includes(cuentaId)) {
     return {ok:false, message:'Seleccioná una cuenta válida para sincronizar.'};
   }
   return syncCentralCurrentWeek_(device || 'system', weekDate, cuentaId);
@@ -63,7 +63,7 @@ function globalFundingStatusAction_(body, device) {
 
   var items = desired.map(function(item) {
     var centralId = String(item.map && item.map.CentralAccountID || '').trim();
-    var desiredAmount = centralRoundUp500_(item.desiredAmount);
+    var desiredAmount = item.cuentaId === 'pago_deudas' ? centralRound_(item.desiredAmount) : centralRoundUp500_(item.desiredAmount);
     var appliedAmount = centralId ? centralGlobalSyncedAmount_(weekDate, item.syncKey, centralId) : 0;
     var account = centralFindAccount_(accounts, centralId);
     return {
@@ -95,7 +95,7 @@ function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld,
   weekDate = ymd_(weekDate) || centralCurrentTuesday_();
   if (!globalSyncReady_()) return {ok:true, disabled:true, weekDate:weekDate, message:'Aportes al archivo global desactivados.'};
   var requestedAccounts = Array.isArray(onlyAccount) ? onlyAccount : [onlyAccount];
-  if (!requestedAccounts.length || requestedAccounts.some(id => !['casa','omoda','coopealianza','u','seguros'].includes(id))) {
+  if (!requestedAccounts.length || requestedAccounts.some(id => !['casa','omoda','coopealianza','u','seguros','pago_deudas'].includes(id))) {
     return {ok:false, weekDate:weekDate, message:'Falta seleccionar una cuenta para sincronizar.'};
   }
 
@@ -131,8 +131,8 @@ function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld,
       }
 
       var prior = centralSyncState_(weekDate, item.syncKey);
-      var desiredAmount = centralRoundUp500_(item.desiredAmount);
-      var pending = prior && String(prior.Status || '') === 'PENDING' && String(prior.OperationID || '');
+      var desiredAmount = item.cuentaId === 'pago_deudas' ? centralRound_(item.desiredAmount) : centralRoundUp500_(item.desiredAmount);
+      var pending = prior && String(prior.LastStatus || prior.Status || '') === 'PENDING' && String(prior.OperationID || '');
       var syncedBefore = pending
         ? num_(prior.SyncedAmount)
         : centralGlobalSyncedAmount_(weekDate, item.syncKey, centralId);
@@ -162,12 +162,12 @@ function syncCentralCurrentWeek_(device, weekDate, onlyAccount, lockAlreadyHeld,
         if (check.found) {
           var previousOperation = check.operation || {};
           if (String(previousOperation.accountId || '') !== centralId ||
-              Math.abs(num_(previousOperation.movement) - num_(prior.Delta)) > 0.005 ||
+              Math.abs(num_(previousOperation.movement) - num_(prior.LastDelta ?? prior.Delta)) > 0.005 ||
               Math.abs(num_(previousOperation.newBalance) - num_(prior.TargetBalance)) > 0.005) {
             results.push({syncKey:item.syncKey, error:'La operación registrada en Central no coincide; requiere revisión manual.'});
             return;
           }
-          centralUpsertSyncState_(weekDate, item, desiredAmount, desiredAmount, num_(prior.Delta), 'OK', prior);
+          centralUpsertSyncState_(weekDate, item, desiredAmount, desiredAmount, num_(prior.LastDelta ?? prior.Delta), 'OK', prior);
           results.push({syncKey:item.syncKey, centralAccountId:centralId, desiredAmount:desiredAmount, delta:0, status:'RECUPERADA'});
           return;
         }
@@ -246,7 +246,7 @@ function centralSyncedAccountIdsForWeek_(weekDate) {
   var ss = SpreadsheetApp.openById(mainSpreadsheetId_());
   var sh = ss.getSheetByName('Central_Sync');
   if (!sh || sh.getLastRow() < 2) return [];
-  var allowed = ['casa','omoda','coopealianza','u','seguros'];
+  var allowed = ['casa','omoda','coopealianza','u','seguros','pago_deudas'];
   var seen = {};
   return sheetObjects_(sh).filter(function(row) {
     if (ymd_(row.WeekDate) !== weekDate) return false;
@@ -415,7 +415,7 @@ function syncConfirmedPersonalCollections_(main, week, ids, sources, review, act
   const model = centralBuildWeekModel_(week,main,sources,review);
   const selected = new Set(ids);
   const accounts = model.accounts.filter(account => centralFullyFunded_(account) &&
-    ['casa','omoda','coopealianza','u','seguros'].includes(account.id));
+    ['casa','omoda','coopealianza','u','seguros','pago_deudas'].includes(account.id));
   let available = 0;
   const funded = new Set();
   model.payments.slice().sort((a,b) => managedGlobalRegisteredAt_(a)-managedGlobalRegisteredAt_(b)).forEach(payment => {
@@ -430,6 +430,7 @@ function syncConfirmedPersonalCollections_(main, week, ids, sources, review, act
       }
     });
   });
+  if (week >= '2026-12-15' && accounts.some(a=>a.id==='pago_deudas')) funded.add('pago_deudas');
   if (!funded.size) return {ok:true,message:'Confirmado. Estos cobros no completan un aporte vinculado para esta semana.'};
   return syncCentralCurrentWeek_(actor,week,[...funded],true,model);
 }
@@ -478,12 +479,14 @@ function centralCashReceivedForWeek_(payments,start,end) {
 function centralDesiredItems_(model, mappings) {
   var out = [];
 
-  ['casa','omoda','coopealianza','u'].forEach(function(cuentaId) {
+  ['casa','omoda','coopealianza','u','pago_deudas'].forEach(function(cuentaId) {
+    if (cuentaId === 'pago_deudas' && model.weekDate < '2026-12-15') return;
     var expense = model.accounts.find(function(a){return a.id === cuentaId;});
     var map = mappings.find(function(m){
       return String(m.CuentaID || '') === cuentaId && !String(m.VehicleID || '');
     });
     // La copia existente no tenía Cuentas casa en Central_Map.
+    if (cuentaId === 'pago_deudas') map = {SyncKey:'golpes_prestamo',CuentaID:cuentaId,CentralAccountID:'golpes_prestamo'};
     if (!map && cuentaId === 'casa') map = {SyncKey:'casa',CuentaID:'casa',CentralAccountID:'cuentas_casa'};
     if (map && cuentaId === 'u') {
       var weekNumber = Math.ceil(Number(String(model.weekDate || '').slice(8,10)) / 7);
