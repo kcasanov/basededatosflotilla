@@ -288,7 +288,7 @@ async function savePaymentV3() {
   row.pendingPaymentId ||= crypto.randomUUID();
   $('savePaymentButton').disabled = true;
   const realDate = isoDate(crTodayUTC());
-  const fundingWeek = paymentDistributionForMovement(row.date, realDate);
+  const fundingWeek = paymentDistributionForMovement(row.date, realDate, entity);
   const fundingTuesday = fundingWeek.week ? parseDate(fundingWeek.week) : operationalTuesday();
   const authorizePersonalFunding = paymentIsPersonal && !isCollectionsRole();
   const beforeCentral = authorizePersonalFunding ? centralFundingSnapshot(fundingTuesday) : null;
@@ -729,7 +729,7 @@ async function saveUberWeekV3(vehicleId) {
     form.dataset.saveRequestId=crypto.randomUUID();
   }
   payload.requestId=form.dataset.saveRequestId;
-  const uberFundingWeek=paymentDistributionForMovement(date,isoDate(crTodayUTC()));
+  const uberFundingWeek=paymentDistributionForMovement(date,isoDate(crTodayUTC()),contractVehicles.find(v=>v.id===vehicleId)?.entity);
   const uberFundingTuesday=uberFundingWeek.week?parseDate(uberFundingWeek.week):operationalTuesday();
   const uberIsPersonal=(contractVehicles.find(v=>v.id===vehicleId)?.entity||'PERSONAL')==='PERSONAL';
   const confirmPersonalFunding=uberIsPersonal && !isCollectionsRole();
@@ -1288,7 +1288,7 @@ function collectionPersonalFundingV3(movements) {
   const byWeek=new Map();
   for (const movement of movements) {
     if (movement.entity!=='PERSONAL') continue;
-    const {week,debtRecovery}=paymentDistributionForMovement(movement.scheduled,movement.date);
+    const {week,debtRecovery}=paymentDistributionForMovement(movement.scheduled,movement.date,movement.entity);
     if (!week) continue;
     const group=byWeek.get(week)||{operational:0,debtRecovery:0};
     group[debtRecovery?'debtRecovery':'operational']+=movement.amount;
@@ -1357,7 +1357,7 @@ async function sendReviewedCollections(movements, entities) {
   let completed=0;
   try {
     for (const movement of movements) {
-      const {week}=paymentDistributionForMovement(movement.scheduled,movement.date);
+      const {week}=paymentDistributionForMovement(movement.scheduled,movement.date,movement.entity);
       const key=movement.entity+'|'+week;
       if (!groups.has(key)) groups.set(key,[]);
       groups.get(key).push(movement.pagoId);

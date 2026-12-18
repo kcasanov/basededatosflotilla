@@ -493,7 +493,7 @@ function confirmCollectionsCentral_(body, actor) {
     }
     const vehicle = vehicles.get(String(payment.VehicleID));
     const entity = vehicle && String(vehicle.Entidad || 'PERSONAL').toUpperCase();
-    const week = managedGlobalWeek_(payment);
+    const week = centralPaymentDistribution_(payment.FechaProgramada, payment.FechaReal || payment.CreatedAt, entity).weekDate;
     if (!['PERSONAL','CATA','NEGOCIO'].includes(entity) || !week) {
       return {ok:false,message:'Un cobro carece de entidad o semana de distribución.'};
     }

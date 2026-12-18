@@ -49,7 +49,7 @@ function bizCashForWeek(tuesday) {
     if (!ids.has(vehicleId)) return;
     const movements = state.movements && state.movements.length ? state.movements : [{date:state.realDate,amount:state.received}];
     movements.forEach(function(m) {
-      const alloc = paymentDistributionForMovement(scheduled, m.date);
+      const alloc = paymentDistributionForMovement(scheduled, m.date, 'NEGOCIO');
       if (alloc.week !== target) return;
       const amount = Number(m.amount || 0);
       if (alloc.debtRecovery) debtRecovery += amount; else operational += amount;

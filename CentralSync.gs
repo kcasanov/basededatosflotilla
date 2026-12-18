@@ -440,7 +440,12 @@ function centralPreviousCalendarMonthDate_(date) {
   var lastDay = new Date(Date.UTC(firstTarget.getUTCFullYear(), firstTarget.getUTCMonth() + 1, 0)).getUTCDate();
   return new Date(Date.UTC(firstTarget.getUTCFullYear(), firstTarget.getUTCMonth(), Math.min(d.getUTCDate(), lastDay)));
 }
-function centralPaymentDistribution_(scheduledDate, realDate) {
+function centralPaymentDistribution_(scheduledDate, realDate, entity) {
+  // Las cuotas personales pertenecen a la semana programada, sin límite de antigüedad.
+  if (!entity || entity === 'PERSONAL') {
+    var due = ymd_(scheduledDate);
+    return {weekDate:due ? centralCurrentTuesday_(due) : '',debtRecovery:false};
+  }
   var scheduled = ymd_(scheduledDate), real = ymd_(realDate);
   if (!scheduled || !real) return {weekDate:'',debtRecovery:false};
   var scheduledObj = new Date(scheduled + 'T00:00:00Z');
@@ -823,7 +828,7 @@ function managedEntity_(vehicle) {
 }
 
 function managedGlobalWeek_(payment) {
-  return centralPaymentDistribution_(payment.FechaProgramada, payment.FechaReal || payment.CreatedAt).weekDate;
+  return centralPaymentDistribution_(payment.FechaProgramada, payment.FechaReal || payment.CreatedAt, 'MANAGED').weekDate;
 }
 
 function managedGlobalAction_(body) {
@@ -1056,7 +1061,7 @@ function managedGlobalSync_(main, entity, weeks, settings) {
   const sources = collectionPaymentSources_(history), review = collectionCentralReview_(history);
   sheetObjects_(main.getSheetByName('Pagos_Reales')).forEach(p => {
     if (!ids.has(String(p.VehicleID)) || !paymentEligibleForCentral_(p,sources,review)) return;
-    const allocation = centralPaymentDistribution_(p.FechaProgramada, p.FechaReal || p.CreatedAt);
+    const allocation = centralPaymentDistribution_(p.FechaProgramada, p.FechaReal || p.CreatedAt, entity);
     if (!allocation.weekDate) return;
     const cash = cashByWeek.get(allocation.weekDate) || {
       before:{operational:0,debtRecovery:0}, total:{operational:0,debtRecovery:0}, included:false

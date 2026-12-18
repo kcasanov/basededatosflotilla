@@ -119,7 +119,12 @@ function previousCalendarMonthDate(date) {
   const lastDay = new Date(Date.UTC(firstTarget.getUTCFullYear(), firstTarget.getUTCMonth() + 1, 0)).getUTCDate();
   return new Date(Date.UTC(firstTarget.getUTCFullYear(), firstTarget.getUTCMonth(), Math.min(d.getUTCDate(), lastDay)));
 }
-function paymentDistributionForMovement(scheduledDate, realDate) {
+function paymentDistributionForMovement(scheduledDate, realDate, entity = 'PERSONAL') {
+  // En Personales cada abono financia la semana de la cuota, incluso si se cobra meses después.
+  if (entity === 'PERSONAL') {
+    const due = normalizeSheetDate(scheduledDate);
+    return {week: due ? isoDate(operationalTuesday(parseDate(due))) : '', debtRecovery: false};
+  }
   const scheduled = normalizeSheetDate(scheduledDate), real = normalizeSheetDate(realDate);
   if (!scheduled || !real) return { week: '', debtRecovery: false };
   const scheduledDateObj = parseDate(scheduled), realDateObj = parseDate(real);
