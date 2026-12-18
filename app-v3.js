@@ -1290,15 +1290,20 @@ function collectionPersonalFundingV3(movements) {
     if (movement.entity!=='PERSONAL') continue;
     const {week,debtRecovery}=paymentDistributionForMovement(movement.scheduled,movement.date,movement.entity);
     if (!week) continue;
-    const group=byWeek.get(week)||{operational:0,debtRecovery:0};
+    const group=byWeek.get(week)||{operational:0,debtRecovery:0,byVehicle:new Map()};
     group[debtRecovery?'debtRecovery':'operational']+=movement.amount;
+    if (!debtRecovery) group.byVehicle.set(movement.vehicleId,(group.byVehicle.get(movement.vehicleId)||0)+movement.amount);
     byWeek.set(week,group);
   }
   return [...byWeek.entries()].sort(([a],[b])=>b.localeCompare(a)).flatMap(([week,contribution])=>{
     const date=parseDate(week), cash=cashAllocationForWeek(date), rows=rowsForTuesday(date);
+    const beforeByVehicle=new Map(cash.byVehicle);
+    for(const [vehicleId,amount] of contribution.byVehicle) {
+      beforeByVehicle.set(vehicleId,Math.max(0,(beforeByVehicle.get(vehicleId)||0)-amount));
+    }
     const before=allocateExpenses(currentExpenses(rows,date),
-      Math.max(0,cash.operational-contribution.operational),Math.max(0,cash.debtRecovery-contribution.debtRecovery));
-    const after=allocateExpenses(currentExpenses(rows,date),cash.operational,cash.debtRecovery);
+      Math.max(0,cash.operational-contribution.operational),Math.max(0,cash.debtRecovery-contribution.debtRecovery),beforeByVehicle);
+    const after=allocateExpenses(currentExpenses(rows,date),cash.operational,cash.debtRecovery,cash.byVehicle);
     return after.flatMap((expense,i)=>{
       const added=expense.assigned-before[i].assigned;
       if (added<=.005) return [];
@@ -1318,7 +1323,7 @@ function renderCollectionsActivityV3() {
     for (const movement of state.movements||[]) {
       const source=movement.collectionSource;
       if (!source || source.centralStatus==='sent' || !movement.pagoId) continue;
-      movements.push({...movement,registered:Date.parse(source.registeredAt),scheduled,vehicle:vehicle?.name||vehicleId,
+      movements.push({...movement,registered:Date.parse(source.registeredAt),scheduled,vehicleId,vehicle:vehicle?.name||vehicleId,
         entity:vehicle?.entity||'',paid:state.status==='PAGADO'});
     }
   }

@@ -56,7 +56,9 @@
       priority: String(e.priority || 'low'),
       order: Number(e.order || 99),
       from: e.from || '',
-      to: e.to || ''
+      to: e.to || '',
+      sourceVehicleId: e.sourceVehicleId || '',
+      installments: e.installments || 0
     };
   }
 
@@ -184,6 +186,7 @@
     const value = draft[key];
 
     if (key === 'type') {
+      if (draft.sourceVehicleId) return draft.installments + ' cuotas mensuales';
       return value === 'automatic'
         ? 'Automático plan'
         : value === 'remainder'
@@ -196,6 +199,7 @@
     }
 
     if (key === 'amount') {
+      if (draft.sourceVehicleId) return money(value) + ' total';
       return draft.type === 'weekly'
         ? money(value)
         : (
@@ -216,8 +220,9 @@
         `<input data-local-field="name"
           value="${escapeAttrV3(d.name)}">`,
 
-      type:
-        `<select data-local-field="type">
+      type: d.sourceVehicleId
+        ? escapeHtmlV3(valueCellLocal(d,'type'))
+        : `<select data-local-field="type">
           <option value="weekly" ${d.type === 'weekly' ? 'selected' : ''}>
             Semanal
           </option>
@@ -234,7 +239,7 @@
           data-local-field="amount"
           type="number"
           min="0"
-          step="500"
+          step="${d.sourceVehicleId ? '0.01' : '500'}"
           value="${Number(d.amount || 0)}"
           ${amountDisabled ? 'disabled' : ''}
         >
@@ -244,7 +249,9 @@
               ? `Monto guardado: ${money(d.amount)} · no se utiliza mientras sea automático`
               : d.type === 'remainder'
                 ? `Monto guardado: ${money(d.amount)} · no se utiliza mientras sea remanente`
-                : `${money(d.amount)} semanal`
+                : d.sourceVehicleId
+                  ? 'Monto total del plan'
+                  : `${money(d.amount)} semanal`
           }
         </div>`,
 
@@ -749,7 +756,7 @@ async function saveAllExpensesLocal() {
               </span>
             </td>
 
-            <td>${escapeHtmlV3(e.name)}${e.id === "pago_deudas" && isoDate(weekDate()) >= "2026-12-15" ? "<br><small>Destino · Golpes Préstamo</small>" : ""}</td>
+            <td>${escapeHtmlV3(e.name)}${e.sourceVehicleId ? '<br><small>Solo ingresos de '+escapeHtmlV3(contractVehicles.find(vehicle=>vehicle.id===e.sourceVehicleId)?.name||e.sourceVehicleId)+'</small>' : ''}${e.id === "pago_deudas" && isoDate(weekDate()) >= "2026-12-15" ? "<br><small>Destino · Golpes Préstamo</small>" : ""}</td>
             <td>${money(need)}</td>
             <td>${money(assigned)}</td>
             <td>${money(falta)}</td>

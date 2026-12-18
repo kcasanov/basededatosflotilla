@@ -336,6 +336,21 @@ function centralSummarizeResult_(result) {
   return result;
 }
 
+function installmentReserveForTuesday(amount, installments, from, tuesday) {
+  if (!from || !Number.isInteger(installments) || installments < 1) return 0;
+  const start = new Date(from+'T00:00:00Z');
+  const year = tuesday.getUTCFullYear(), month = tuesday.getUTCMonth();
+  const monthIndex = (year-start.getUTCFullYear())*12 + month-start.getUTCMonth();
+  if (!Number.isFinite(monthIndex) || monthIndex < 0 || monthIndex >= installments) return 0;
+
+  const total = Math.max(0, Math.round(Number(amount)*100));
+  const monthly = Math.floor(total*(monthIndex+1)/installments) - Math.floor(total*monthIndex/installments);
+  const day = tuesday.getUTCDate(), index = Math.floor((day-1)/7);
+  const lastDay = new Date(Date.UTC(year,month+1,0)).getUTCDate();
+  const weeks = index + 1 + Math.floor((lastDay-day)/7);
+  return (Math.round(monthly*(index+1)/weeks)-Math.round(monthly*index/weeks))/100;
+}
+
 function centralBuildWeekModel_(weekDate, ss, sources, review) {
   ss = ss || SpreadsheetApp.openById(mainSpreadsheetId_());
   if (!sources || !review) {
@@ -344,28 +359,36 @@ function centralBuildWeekModel_(weekDate, ss, sources, review) {
     review = collectionCentralReview_(history);
   }
   // Las cuentas de Personal se fondean desde ingresos de vehículos de Personal.
-  var vehicles = sheetObjects_(ss.getSheetByName('Vehiculos')).filter(function(v) {
+  var allPersonalVehicles = sheetObjects_(ss.getSheetByName('Vehiculos')).filter(v =>
+    String(v.Entidad || 'PERSONAL').toUpperCase() === 'PERSONAL');
+  var vehicles = allPersonalVehicles.filter(function(v) {
     var op = String(v.OperacionEstado || 'ACTIVO').toUpperCase();
-    var entity = String(v.Entidad || 'PERSONAL').toUpperCase();
-    return entity === 'PERSONAL' &&
-      op !== 'FINALIZADO' &&
+    return op !== 'FINALIZADO' &&
       op !== 'CANCELADO' &&
       String(v.Estado || 'ACTIVO').toUpperCase() !== 'INACTIVO';
   });
-  var personalVehicleIds = {};
-  vehicles.forEach(function(v) { personalVehicleIds[String(v.VehicleID || '')] = true; });
+  var personalVehicleIds = new Set(allPersonalVehicles.map(vehicle => String(vehicle.VehicleID)));
   var plans = plansWithExternalSchedule_(vehicles,sheetObjects_(ss.getSheetByName('Plan_Pagos')));
   var rows = centralScheduledRows_(vehicles, plans, weekDate, true, readQuotaAdjustments_(ss));
 
-  var personalPayments = sheetObjects_(ss.getSheetByName('Pagos_Reales')).filter(function(p) {
-    return !!personalVehicleIds[String(p.VehicleID || '')] && paymentEligibleForCentral_(p,sources,review);
+  const scheduledVehicleIds = new Set(vehicles.map(vehicle=>String(vehicle.VehicleID)));
+  const accountRows = sheetObjects_(ss.getSheetByName('Cuentas'));
+  const restrictedVehicleIds = new Set(accountRows.filter(a =>
+    String(a.Entidad || 'PERSONAL').toUpperCase() === 'PERSONAL' &&
+    String(a.Activa || '').toUpperCase() !== 'FALSE' &&
+    (!a.VigenteDesde || weekDate >= ymd_(a.VigenteDesde)) &&
+    (!a.VigenteHasta || weekDate <= ymd_(a.VigenteHasta))).map(a => String(a.VehiculoOrigen || '').trim()).filter(Boolean));
+  var personalPayments = sheetObjects_(ss.getSheetByName('Pagos_Reales')).filter(function(payment) {
+    const vehicleId = String(payment.VehicleID || '');
+    return (scheduledVehicleIds.has(vehicleId) || (personalVehicleIds.has(vehicleId) && restrictedVehicleIds.has(vehicleId))) &&
+      paymentEligibleForCentral_(payment,sources,review);
   });
   var cash = centralCashAllocationForWeek_(personalPayments, weekDate);
   var available = cash.operational;
   var automaticIVA = rows.reduce(function(sum,r) { return sum + num_(r.iva); }, 0);
   var automaticInsurance = rows.reduce(function(sum,r) { return sum + num_(r.insurance); }, 0);
 
-  var accounts = sheetObjects_(ss.getSheetByName('Cuentas')).filter(function(a) {
+  var accounts = accountRows.filter(function(a) {
     var from = ymd_(a.VigenteDesde), to = ymd_(a.VigenteHasta);
     var entity = String(a.Entidad || 'PERSONAL').toUpperCase();
     return entity === 'PERSONAL' &&
@@ -376,12 +399,16 @@ function centralBuildWeekModel_(weekDate, ss, sources, review) {
     var id = String(a.CuentaID || '');
     var type = String(a.Tipo || 'SEMANAL').toUpperCase();
     var need = 0;
-    if (id === 'iva') need = automaticIVA;
+    const sourceVehicleId = String(a.VehiculoOrigen || '').trim();
+    if (sourceVehicleId && type === 'SEMANAL') {
+      need = installmentReserveForTuesday(num_(a.Monto),num_(a.CuotasMensuales),ymd_(a.VigenteDesde),new Date(weekDate+'T00:00:00Z'));
+    } else if (id === 'iva') need = automaticIVA;
     else if (id === 'seguros') need = automaticInsurance;
     else if (type === 'SEMANAL') need = (id === 'casa' && centralIsFifthTuesday_(new Date(weekDate + 'T00:00:00Z'))) ? 0 : num_(a.Monto);
     return {
       id:id,
       type:type,
+      sourceVehicleId,
       need:need,
       assigned:0,
       priority:String(a.Prioridad || 'BAJA').toUpperCase(),
@@ -396,7 +423,16 @@ function centralBuildWeekModel_(weekDate, ss, sources, review) {
     return ar - br || a.order - b.order;
   });
   var remaining = available, threshold = 0;
-  regular.forEach(function(a) {
+  const reserves = new Map();
+  for (const account of regular.filter(a=>a.sourceVehicleId)) {
+    const vehicle = account.sourceVehicleId;
+    const reserved = reserves.get(vehicle) || 0;
+    const source = Math.max(0, (cash.byVehicle.get(vehicle) || 0) - reserved);
+    account.assigned = Math.min(account.need, remaining, source);
+    reserves.set(vehicle,reserved+account.assigned);
+    remaining -= account.assigned;
+  }
+  regular.filter(a=>!a.sourceVehicleId).forEach(function(a) {
     threshold += a.need;
     a.fundingThreshold = threshold;
     a.assigned = Math.min(a.need, remaining);
@@ -408,7 +444,7 @@ function centralBuildWeekModel_(weekDate, ss, sources, review) {
     rem.assigned = Math.max(0, remaining + cash.debtRecovery);
   }
 
-  return {weekDate:weekDate, rows:rows, accounts:accounts, payments:personalPayments, available:cash.total, operationalAvailable:cash.operational, debtRecovery:cash.debtRecovery};
+  return {weekDate:weekDate, rows:rows, accounts:accounts, payments:personalPayments, reserves, available:cash.total, operationalAvailable:cash.operational, debtRecovery:cash.debtRecovery};
 }
 function syncConfirmedPersonalCollections_(main, week, ids, sources, review, actor) {
   if (!globalSyncReady_()) return {ok:false,message:'Los aportes al archivo global están desactivados.'};
@@ -417,12 +453,15 @@ function syncConfirmedPersonalCollections_(main, week, ids, sources, review, act
   const accounts = model.accounts.filter(account => centralFullyFunded_(account) &&
     ['casa','omoda','coopealianza','u','seguros','pago_deudas'].includes(account.id));
   let available = 0;
-  const funded = new Set();
+  const funded = new Set(), reserves = new Map(model.reserves);
   model.payments.slice().sort((a,b) => managedGlobalRegisteredAt_(a)-managedGlobalRegisteredAt_(b)).forEach(payment => {
     const {weekDate,debtRecovery} = centralPaymentDistribution_(payment.FechaProgramada,payment.FechaReal||payment.CreatedAt);
     if (weekDate !== week || debtRecovery) return;
     const before = available;
-    available += num_(payment.MontoRecibido);
+    const amount = num_(payment.MontoRecibido), vehicleId = String(payment.VehicleID || '');
+    const withheld = Math.min(amount,reserves.get(vehicleId) || 0);
+    reserves.set(vehicleId,(reserves.get(vehicleId) || 0)-withheld);
+    available += amount-withheld;
     if (!selected.has(String(payment.PagoID))) return;
     accounts.forEach(account => {
       if (Math.min(available,account.fundingThreshold) - Math.max(before,account.fundingThreshold-account.need) > .005) {
@@ -458,13 +497,17 @@ function centralPaymentDistribution_(scheduledDate, realDate, entity) {
   };
 }
 function centralCashAllocationForWeek_(payments, weekDate) {
-  var result = {operational:0,debtRecovery:0,total:0};
+  var result = {operational:0,debtRecovery:0,total:0,byVehicle:new Map()};
   payments.forEach(function(p) {
     var allocation = centralPaymentDistribution_(p.FechaProgramada, p.FechaReal || p.CreatedAt);
     if (allocation.weekDate !== weekDate) return;
     var amount = num_(p.MontoRecibido);
     if (allocation.debtRecovery) result.debtRecovery += amount;
-    else result.operational += amount;
+    else {
+      result.operational += amount;
+      const id = String(p.VehicleID || '');
+      result.byVehicle.set(id,(result.byVehicle.get(id)||0)+amount);
+    }
   });
   result.total = result.operational + result.debtRecovery;
   return result;
