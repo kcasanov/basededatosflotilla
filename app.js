@@ -135,6 +135,7 @@ function paymentDistributionForMovement(scheduledDate, realDate, entity = 'PERSO
 }
 function cashAllocationForWeek(tuesday = weekDate()) {
   const targetWeek = isoDate(tuesday);
+  const byVehicle = new Map();
   let operational = 0, debtRecovery = 0;
   Object.entries(paymentState).forEach(([key, state]) => {
     const parts = key.split('|');
@@ -148,10 +149,13 @@ function cashAllocationForWeek(tuesday = weekDate()) {
       if (allocation.week !== targetWeek) return;
       const amount = Number(movement.amount || 0);
       if (allocation.debtRecovery) debtRecovery += amount;
-      else operational += amount;
+      else {
+        operational += amount;
+        byVehicle.set(vehicleId, (byVehicle.get(vehicleId) || 0) + amount);
+      }
     });
   });
-  return { operational, debtRecovery, total: operational + debtRecovery };
+  return { operational, debtRecovery, byVehicle, total: operational + debtRecovery };
 }
 function receivedCashForWeek(tuesday = weekDate()) {
   return cashAllocationForWeek(tuesday).total;
@@ -350,7 +354,9 @@ async function loadProductionData() {
         from: normalizeSheetDate(a.VigenteDesde) || null,
         to: normalizeSheetDate(a.VigenteHasta) || null,
         entity,
-        periodicity
+        periodicity,
+        sourceVehicleId: entity === 'PERSONAL' ? String(a.VehiculoOrigen || '').trim() : '',
+        installments: Number(a.CuotasMensuales || 0)
       };
     }) : [];
   expenseConfig = mappedAccounts.filter(a => a.entity === 'PERSONAL');
@@ -531,6 +537,21 @@ function getLateRows() {
 function isFifthTuesday(tuesday) {
   return Math.floor((tuesday.getUTCDate() - 1) / 7) + 1 >= 5;
 }
+function installmentReserveForTuesday(amount, installments, from, tuesday) {
+  if (!from || !Number.isInteger(installments) || installments < 1) return 0;
+  const start = new Date(from+'T00:00:00Z');
+  const year = tuesday.getUTCFullYear(), month = tuesday.getUTCMonth();
+  const monthIndex = (year-start.getUTCFullYear())*12 + month-start.getUTCMonth();
+  if (!Number.isFinite(monthIndex) || monthIndex < 0 || monthIndex >= installments) return 0;
+
+  const total = Math.max(0, Math.round(Number(amount)*100));
+  const monthly = Math.floor(total*(monthIndex+1)/installments) - Math.floor(total*monthIndex/installments);
+  const day = tuesday.getUTCDate(), index = Math.floor((day-1)/7);
+  const lastDay = new Date(Date.UTC(year,month+1,0)).getUTCDate();
+  const weeks = index + 1 + Math.floor((lastDay-day)/7);
+  return (Math.round(monthly*(index+1)/weeks)-Math.round(monthly*index/weeks))/100;
+}
+
 function currentExpenses(expectedRows, tuesday = weekDate()) {
   const iso = isoDate(tuesday);
   const automaticIVA = expectedRows.reduce((s, r) => s + Number(r.iva || 0), 0);
@@ -539,7 +560,9 @@ function currentExpenses(expectedRows, tuesday = weekDate()) {
     .filter(e => dateInRange(iso, e.from, e.to))
     .map(e => {
       let need = 0;
-      if (e.id === 'iva' || e.name === 'IVA') need = automaticIVA;
+      if (e.sourceVehicleId && e.type === 'weekly') {
+        need = installmentReserveForTuesday(e.amount, e.installments, e.from, tuesday);
+      } else if (e.id === 'iva' || e.name === 'IVA') need = automaticIVA;
       else if (e.id === 'seguros' || e.name === 'Seguros') need = automaticInsurance;
       else if (e.type === 'weekly') {
         need = (e.id === 'casa' || e.name === 'Cuentas casa') && isFifthTuesday(tuesday) ? 0 : e.amount;
@@ -547,11 +570,21 @@ function currentExpenses(expectedRows, tuesday = weekDate()) {
       return { ...e, need, assigned: 0 };
     });
 }
-function allocateExpenses(rows, available, debtRecovery = 0) {
+function allocateExpenses(rows, available, debtRecovery = 0, byVehicle = new Map()) {
   let remaining = Math.max(0, Number(available || 0));
+  const availableByVehicle = new Map(byVehicle);
   const regular = rows.filter(x => x.type !== 'remainder')
     .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority) || a.order - b.order);
-  regular.forEach(e => { e.assigned = Math.min(e.need, remaining); remaining -= e.assigned; });
+  for (const e of regular.filter(item => item.sourceVehicleId)) {
+    const source = Math.max(0, availableByVehicle.get(e.sourceVehicleId) || 0);
+    e.assigned = Math.min(e.need, remaining, source);
+    availableByVehicle.set(e.sourceVehicleId, source - e.assigned);
+    remaining -= e.assigned;
+  }
+  for (const e of regular.filter(item => !item.sourceVehicleId)) {
+    e.assigned = Math.min(e.need, remaining);
+    remaining -= e.assigned;
+  }
   const rem = rows.find(x => x.type === 'remainder');
   if (rem) {
     const directDebt = Math.max(0, Number(debtRecovery || 0));
@@ -564,7 +597,7 @@ function allocateExpenses(rows, available, debtRecovery = 0) {
 function centralFundingSnapshot(tuesday = operationalTuesday()) {
   const rows = rowsForTuesday(tuesday);
   const cash = cashAllocationForWeek(tuesday);
-  const expenses = allocateExpenses(currentExpenses(rows, tuesday), cash.operational, cash.debtRecovery);
+  const expenses = allocateExpenses(currentExpenses(rows, tuesday), cash.operational, cash.debtRecovery, cash.byVehicle);
   return Object.fromEntries(expenses
     .filter(e => ['casa','omoda','coopealianza','u','seguros'].includes(e.id) ||
       (e.id === 'pago_deudas' && isoDate(tuesday) >= '2026-12-15'))
@@ -856,7 +889,7 @@ function renderWeek() {
   </div>`).join('') : '<div class="placeholder">No hay ingresos atrasados.</div>';
 
   if (isCollectionsRole()) return;
-  const expenses = allocateExpenses(currentExpenses(rows, d), cash.operational, cash.debtRecovery);
+  const expenses = allocateExpenses(currentExpenses(rows, d), cash.operational, cash.debtRecovery, cash.byVehicle);
   renderExpenseAllocation(expenses, received);
   renderSummary();
   void refreshGlobalFundingStatus(d).then(() => {
@@ -904,7 +937,7 @@ function distributeCurrentWeek() {
   const tuesday = weekDate();
   const rows = rowsForCurrentWeek();
   const cash = cashAllocationForWeek(tuesday);
-  renderExpenseAllocation(allocateExpenses(currentExpenses(rows, tuesday), cash.operational, cash.debtRecovery), cash.total);
+  renderExpenseAllocation(allocateExpenses(currentExpenses(rows, tuesday), cash.operational, cash.debtRecovery, cash.byVehicle), cash.total);
 }
 function openLatePayment(i) {
   const rows = getLateRows();
@@ -1110,7 +1143,9 @@ function projectMonth(y, m, extraCars = 0, extraWeekly = 80000) {
     const iso = isoDate(t);
     expenseConfig.filter(e => e.type === 'weekly' && dateInRange(iso, e.from, e.to)).forEach(e => {
       if ((e.id === 'casa' || e.name === 'Cuentas casa') && isFifthTuesday(t)) return;
-      fixed += e.amount;
+      fixed += e.sourceVehicleId
+        ? installmentReserveForTuesday(e.amount, e.installments, e.from, t)
+        : e.amount;
     });
   });
   const expenses = fixed + iva + insurance;
