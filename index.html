@@ -4,10 +4,12 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Base de Datos Flotilla</title>
 <style>
-:root{--n:#071a33;--g:#d7b928;--bg:#f5f7fb;--t:#172033;--m:#667085;--l:#e4e7ec}
+:root{--n:#071a33;--g:#d7b928;--bg:#f5f7fb;--t:#172033;--m:#667085;--l:#e4e7ec;--page-gutter:clamp(16px,2vw,32px)}
 *{box-sizing:border-box}body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--t)}
-header{background:var(--n);color:#fff;padding:18px 20px;border-bottom:4px solid var(--g)}
-.wrap{max-width:1200px;margin:auto;padding:0 16px 40px}.nav{display:flex;gap:7px;overflow:auto;background:#fff;padding:10px 16px;border-bottom:1px solid var(--l)}
+header{background:var(--n);color:#fff;padding:18px 0;border-bottom:4px solid var(--g)}
+.wrap{margin:auto;padding:0 var(--page-gutter) 40px}
+.nav{display:flex;gap:7px;overflow:auto;background:#fff;padding:10px var(--page-gutter);border-bottom:1px solid var(--l)}
+#appShell > .businessNav{padding-inline:var(--page-gutter)}
 .nav button{white-space:nowrap}.navbtn.active{background:#071a33;color:#fff}.view{display:none;margin-top:20px}.view.active{display:block}
 .card{background:#fff;border:1px solid var(--l);border-radius:16px;padding:18px;margin-bottom:16px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.cols{display:grid;grid-template-columns:1.05fr .95fr;gap:16px}
@@ -22,6 +24,8 @@ button{border:0;border-radius:9px;padding:10px 13px;font-weight:800;cursor:point
 .note{font-size:12px;color:#475467;background:#f8fafc;border-left:4px solid var(--g);padding:10px;border-radius:8px;margin-top:10px;line-height:1.5}
 .dist{display:grid;grid-template-columns:1fr 120px auto;gap:8px;align-items:end;margin:8px 0}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .table{overflow:auto;border:1px solid var(--l);border-radius:10px}table{border-collapse:collapse;width:100%;min-width:1180px}th,td{padding:8px;border-bottom:1px solid #edf0f4;font-size:12px;text-align:right;white-space:nowrap}th{background:var(--n);color:#fff}th:first-child,th:nth-child(2),td:first-child,td:nth-child(2){text-align:left}
+#collectionsActivity .table > table{min-width:0}
+#collectionsActivity th,#collectionsActivity td{white-space:normal;overflow-wrap:break-word}
 .placeholder{padding:28px;text-align:center;border:1px dashed #cfd5df;border-radius:12px;color:var(--m)}
 .ok{color:#137333}.bad{color:#b42318}.status{font-size:12px;margin-top:8px;color:var(--m)}
 @media(max-width:850px){.cols{grid-template-columns:1fr}}@media(max-width:560px){.grid,.metrics,.scens{grid-template-columns:1fr}}
@@ -134,7 +138,7 @@ body.collections-only [data-admin-only]{display:none!important}
 .uberForm{background:#f8fafc;border:1px solid var(--l);border-radius:13px;padding:14px}.uberInputGrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}.pendingWeeks{margin-top:14px}.pendingWeekLine{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--l);font-size:12px}.pendingWeekLine b{color:#b42318}
 .movementList{display:grid;gap:6px;margin-top:10px}.movementRow{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--l);font-size:12px}.smallPlaceholder{padding:14px}.configTable{min-width:1100px}.configTable input,.configTable select{min-width:120px;padding:7px;font-size:12px}
 .historyTable{min-width:760px;table-layout:fixed}.historyTable th,.historyTable td{text-align:center!important;white-space:normal;font-size:13px}.historyTable th:nth-child(1){width:26%}.historyTable th:nth-child(2),.historyTable th:nth-child(3){width:20%}.historyTable th:nth-child(4){width:18%}.historyTable th:nth-child(5){width:16%}
-.headerActions{display:flex;gap:8px;align-items:center}.configButton{background:#171717;color:#d7b928;border:1px solid #3b2f0c}
+.headerActions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.configButton{background:#171717;color:#d7b928;border:1px solid #3b2f0c}
 body.dark .vehicleControlCard,body.dark .uberForm,body.dark .legacySummary{background:#0f0f10;color:#f5f5f5;border-color:#242424}body.dark .vehicleCardHead small{color:#aaa}body.dark .cardTotals b,body.dark .legacyRow b{color:#fff}body.dark .legacyBalance{background:#151515}body.dark .pendingWeekLine,body.dark .legacyRow,body.dark .vehicleCardBody,body.dark .movementRow{border-color:#242424}body.dark .uberForm{background:#111}
 @media(max-width:850px){.uberLayout{grid-template-columns:1fr}.pendingWeekLine{grid-template-columns:1fr auto}.pendingWeekLine button{grid-column:1/-1}.vehicleCardHead{align-items:flex-start}.uberInputGrid{grid-template-columns:1fr}}
 
