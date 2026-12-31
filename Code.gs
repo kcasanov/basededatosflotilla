@@ -375,7 +375,7 @@ function protected_(body, handler) {
       return {ok:false,message:'No se pudo completar el movimiento. Recargá los datos antes de reintentar.'};
     }
   };
-  const mutations=['markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota',
+  const mutations=['updateVehicleConfig','markPayment','unmarkPayment','reverseUberWeek','saveUberWeek','editDannyQuota','editVehicleQuota',
     'updateAccount','updateManagedExpenses','setCataEnvelope','createAccount','deleteAccount','syncManagedGlobal','confirmCollectionsCentral','rotateCollectionsAccess','revokeCollectionsAccess'];
   if (!mutations.includes(action)) return invoke();
   const lock=LockService.getScriptLock();
@@ -755,6 +755,21 @@ function externalPlanSheet_(vehicle, books) {
   return books.get(override).getSheetByName(tab);
 }
 
+function quotaPlanIdentity_(vehicle, sheet) {
+  if (!sheet) throw new Error('No se encontró la pestaña vinculada de '+String(vehicle.Nombre||vehicle.VehicleID)+'. Revisá Configuración antes de editar.');
+  if (isTestMode_()) return sheet;
+  const normalize=value=>String(value||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+  const expected=normalize(vehicle.Placa), header=sheet.getRange(1,1,7,Math.min(12,sheet.getLastColumn())).getDisplayValues();
+  for(let r=0;r<header.length-1;r++) for(let col=0;col<header[r].length;col++){
+    if(normalize(header[r][col])!=='PLACA') continue;
+    const found=normalize(header[r+1][col]);
+    if(!expected || !found || expected!==found) throw new Error('La placa del plan de '+String(vehicle.Nombre||vehicle.VehicleID)+' no coincide con Flotilla ('+expected+' / '+found+'). No se modificó ningún dato.');
+    return sheet;
+  }
+  // Historical templates do not contain a plate. They retain their exact configured book/tab.
+  return sheet;
+}
+
 function vehicleObjectById_(vehicleId){
   const ss=SpreadsheetApp.openById(mainSpreadsheetId_()),rows=sheetObjects_(ss.getSheetByName('Vehiculos')); return rows.find(r=>String(r.VehicleID)===String(vehicleId))||null;
 }
@@ -864,7 +879,8 @@ function editDannyQuota_(body, device) {
   if (body.montoCuota === undefined && (!Number.isInteger(workedDays) || workedDays < 0 || workedDays > DANNY_WEEK_DAYS_)) {
     return {ok:false,message:'Ingresá los días trabajados de la semana, de 0 a 7.'};
   }
-  const {sheet,values,notes,rows} = dannyPlanRows_();
+  const {sheet,values,notes,rows} = dannyPlanRows_(quotaPlanIdentity_(vehicle,externalPlanSheet_(vehicle)));
+  if (new Set(rows.map(row=>row.date)).size!==rows.length) return {ok:false,message:'Hay fechas repetidas en el plan de Danny; no se modificó ninguna cuota.'};
   const original = rows.filter(row=>!row.deferred);
   const target = original.find(row=>row.date===date), last = original[original.length-1];
   const weeklyCap = Math.round(num_(vehicle.CuotaSemanal)*100);
@@ -1006,6 +1022,12 @@ function editDannyQuota_(body, device) {
       adjustment.write();
     }
     SpreadsheetApp.flush();
+    const confirmed=dannyPlanRows_(sheet).rows, confirmedTail=confirmed.filter(row=>row.deferred);
+    if (new Set(confirmed.map(row=>row.date)).size!==confirmed.length ||
+      !confirmed.some(row=>row.date===date&&quotaCents_(row.amount)===cents) ||
+      confirmedTail.length!==tailCount || confirmedTail.some((row,i)=>row.date!==tailDateAt(i)||row.week!==last.week+i+1||quotaCents_(row.amount)!==quotaCents_(amountAt(i)))) {
+      throw new Error('No se confirmó el calendario completo de Danny después de guardar.');
+    }
   } catch (error) {
     let restored=true;
     const steps=[
@@ -1171,7 +1193,7 @@ function quotaEditContext_(body) {
     receipts.set(due,(receipts.get(due)||0)+quotaCents_(num_(row.MontoRecibido)));
   });
   if (vehicleId===DANNY_VEHICLE_ID_) {
-    const rows=dannyPlanRows_().rows, target=rows.find(row=>row.date===date && !row.deferred);
+    const rows=dannyPlanRows_(quotaPlanIdentity_(vehicle,externalPlanSheet_(vehicle))).rows, target=rows.find(row=>row.date===date && !row.deferred);
     if (!target) throw new Error('Seleccioná una cuota regular del S1 Pro.');
     const adjustableUber=dannyUberQuotaMovement_(payments,sheetObjects_(main.getSheetByName('Uber_Semanas')),date);
     return {vehicle,vehicleId,main,receipts,date,base:target.baseAmount,current:target.amount,workedDays:target.workedDays,
@@ -1179,14 +1201,17 @@ function quotaEditContext_(body) {
   }
 
   const records=readQuotaAdjustments_(main).filter(row=>String(row.VehicleID)===vehicleId);
+  if (new Set(records.map(row=>ymd_(row.FechaProgramada))).size!==records.length) throw new Error('Existen ajustes duplicados; no se modificó el contrato.');
   const overrides=new Map(records.filter(row=>!bool_(row.Diferida)).map(row=>[ymd_(row.FechaProgramada),row]));
   const oldTail=records.filter(row=>bool_(row.Diferida)).map(row=>({date:ymd_(row.FechaProgramada),week:num_(row.Semana),amount:num_(row.CuotaTotal)}))
     .sort((a,b)=>a.date.localeCompare(b.date));
-  const external=bool_(vehicle.PlanIntegracionActiva)&&vehicle.PlanSheetTab
-    ? externalPlanSheet_(vehicle) : null;
+  const external=bool_(vehicle.PlanIntegracionActiva)
+    ? quotaPlanIdentity_(vehicle,externalPlanSheet_(vehicle)) : null;
   const layout=legacyQuotaLayout_(external);
   if (external && !layout) throw new Error('No se reconoció el formato del plan de '+vehicle.Nombre+'.');
   const externalRows=legacyQuotaRows_(external,layout).filter(row=>row.hasAmount);
+  if (external && !externalRows.length) throw new Error('El plan vinculado no contiene cuotas válidas; no se modificó.');
+  if (new Set(externalRows.map(row=>row.date)).size!==externalRows.length) throw new Error('El plan tiene fechas repetidas; revisá el contrato antes de editar.');
   const tailDates=new Set(oldTail.map(row=>row.date));
   const externalOriginal=externalRows.filter(row=>!tailDates.has(row.date));
   const explicit=sheetObjects_(main.getSheetByName('Plan_Pagos')).filter(row=>String(row.VehicleID)===vehicleId)
@@ -1194,6 +1219,8 @@ function quotaEditContext_(body) {
     .sort((a,b)=>a.date.localeCompare(b.date));
   const fallback=()=>calendarQuotaDates_(vehicle).map((due,i)=>({date:due,week:i+1,amount:num_(vehicle.CuotaSemanal)}));
   const original=externalOriginal.length ? externalOriginal : explicit.length ? explicit : fallback();
+  if (external && records.some(record=>ymd_(record.FinOriginal)!==original[original.length-1]?.date)) throw new Error('El vencimiento del contrato cambió respecto a los ajustes guardados. Revisá el plan antes de editar.');
+  if (external && original.length && ymd_(vehicle.FechaInicio) && original[0].date!==ymd_(vehicle.FechaInicio)) throw new Error('La fecha inicial del plan no coincide con el contrato de '+String(vehicle.Nombre||vehicle.VehicleID)+'.');
   const target=original.find(row=>row.date===date);
   if (!target) throw new Error('Seleccioná una cuota original del contrato. Las cuotas diferidas se calculan a partir de esos ajustes.');
   const saved=overrides.get(date);
@@ -1243,6 +1270,7 @@ function editVehicleQuota_(body, device) {
     return {ok:false,message:'Hay un registro de Uber posterior. Elegí una cuota sin liquidaciones posteriores.'};
   }
   const newAmount=newCents/100, last=original[original.length-1];
+  const unchanged=newAmount===summary.current;
   const insurance=centralDefaultInsurance_(vehicle);
   const edited={VehicleID:vehicleId,FechaProgramada:date,Semana:target.week,CuotaOriginal:summary.base,CuotaTotal:newAmount,
     Seguro:Math.min(insurance,newAmount),IVA:centralRound_(newAmount*.13),Diferida:false,FinOriginal:last.date};
@@ -1260,7 +1288,8 @@ function editVehicleQuota_(body, device) {
 
   const result={ok:true,amount:newAmount,deferred:deferred/100,dueDate:tail[0]?.date||null,
     lastDueDate:tail[tail.length-1]?.date||null,tailCount:tail.length};
-  if (newAmount===summary.current) return result;
+  // Saving the same amount never adds another tail; nevertheless verify the external mirror.
+  if (unchanged && !context.external) return result;
   const appended=tail.map(row=>({VehicleID:vehicleId,FechaProgramada:row.date,Semana:row.week,CuotaOriginal:0,CuotaTotal:row.amount,
     Seguro:0,IVA:centralRound_(row.amount*.13),Diferida:true,FinOriginal:last.date}));
   const records=readQuotaAdjustments_(main).filter(row=>String(row.VehicleID)!==vehicleId)
@@ -1270,11 +1299,17 @@ function editVehicleQuota_(body, device) {
   let mirror, statement;
   try {
     mirror=stageExternalQuotaWrite_(context,summary,newAmount,tail);
-    statement=stageUberQuotaWrite_(context,newAmount);
+    statement=unchanged ? null : stageUberQuotaWrite_(context,newAmount);
     mirror?.write();
     statement?.write();
-    writeQuotaAdjustments_(table,records);
+    if (!unchanged) writeQuotaAdjustments_(table,records);
     SpreadsheetApp.flush();
+    mirror?.verify();
+    if (!unchanged) {
+      const saved=readQuotaAdjustments_(main).filter(row=>String(row.VehicleID)===vehicleId);
+      if(saved.length!==overrides.size+appended.length || new Set(saved.map(row=>ymd_(row.FechaProgramada))).size!==saved.length ||
+          [...overrides.values(),...appended].some(row=>!saved.some(item=>ymd_(item.FechaProgramada)===row.FechaProgramada && num_(item.Semana)===row.Semana && quotaCents_(num_(item.CuotaTotal))===quotaCents_(num_(row.CuotaTotal)) && bool_(item.Diferida)===row.Diferida))) throw new Error('No se confirmaron los ajustes guardados en Flotilla.');
+    }
   } catch (error) {
     let restored=true;
     for (const undo of [()=>mirror?.restore(),()=>statement?.restore(),()=>restoreSheet_(backup),()=>SpreadsheetApp.flush()]) {
@@ -1282,7 +1317,7 @@ function editVehicleQuota_(body, device) {
     }
     return {ok:false,message:(restored?'El ajuste se canceló. ':'No se pudo restaurar todo el plan. Revisá el archivo antes de reintentar. ')+error.message};
   }
-  log_('CUOTA',vehicleId,'EDIT_QUOTA',JSON.stringify({date,original:summary.base,before:summary.current,...result}),device);
+  if (!unchanged) log_('CUOTA',vehicleId,'EDIT_QUOTA',JSON.stringify({date,original:summary.base,before:summary.current,...result}),device);
   return result;
 }
 
@@ -1326,59 +1361,85 @@ function writeQuotaAdjustments_(sheet, records) {
 }
 
 function stageExternalQuotaWrite_(context, summary, newAmount, tail) {
-  const {external:sheet,layout,target,receipts,externalRows,oldTail,original}=context;
+  const {external:sheet,layout,target,receipts,externalRows,oldTail,original,overrides}=context;
   if (!sheet) return null;
-  const last=original[original.length-1];
+  const last=original[original.length-1],first=last.row+1;
   const previous=new Map(oldTail.map(row=>[row.date,externalRows.find(entry=>entry.date===row.date)]));
-  if ([...previous.values()].some(row=>!row)) throw new Error('Hay fechas diferidas que no aparecen en el archivo del contrato.');
-  const first=oldTail.length ? previous.get(oldTail[0].date).row : last.row+1;
-  const slots=Math.max(oldTail.length,tail.length);
-  // Keep rows containing other tables or notes in place. Insert ahead of them if a new block is needed.
-  const rowNumbers=oldTail.map(row=>previous.get(row.date).row);
-  if (rowNumbers.some((row,i)=>row!==first+i)) throw new Error('Las cuotas diferidas del contrato no están en filas consecutivas.');
-  const quota=sheet.getRange(target.row,layout.total+1), state=sheet.getRange(target.row,layout.state+1);
-  if (quota.getFormula() || state.getFormula()) throw new Error('La cuota o el estado usa una fórmula que requiere revisión.');
-  const oldQuota=quota.getValue(), oldNote=quota.getNote(), oldState=state.getValue();
-  const encode=amount=>typeof oldQuota==='string' ? dannyMoneyCell_(amount) : amount;
-  const status=(date,amount)=>(receipts.get(date)||0)>=quotaCents_(amount)-PAYMENT_TOLERANCE_CRC_*100?'Pagado':'Pendiente';
+  const present=oldTail.filter(row=>previous.get(row.date));
+  // A missing suffix can be reconstructed from the saved adjustments. Never overwrite an unrelated row.
+  if (present.some((row,i)=>row.date!==oldTail[i].date || previous.get(row.date).row!==first+i ||
+      previous.get(row.date).week!==row.week || quotaCents_(previous.get(row.date).amount)!==quotaCents_(row.amount)))
+    throw new Error('Las cuotas diferidas existentes no coinciden con los ajustes guardados. Revisá el contrato.');
+  for (const row of present) {
+    const entry=previous.get(row.date), note=sheet.getRange(entry.row,layout.week+1).getNote();
+    if(note!==EXTERNAL_TAIL_NOTE_) throw new Error('Hay una cuota no identificada como diferida en '+row.date+'. No se sobrescribió.');
+  }
   const width=Math.max(layout.week,layout.date,layout.total,layout.state)+1;
-  const oldTailRange=oldTail.length ? sheet.getRange(first,1,oldTail.length,width) : null;
-  const oldTailValues=oldTailRange?.getValues(), oldTailNotes=oldTailRange?.getNotes();
+  const slots=Math.max(present.length,tail.length),toInsert=slots-present.length;
+  const encode=amount=>typeof target.raw==='string' ? dannyMoneyCell_(amount) : amount;
+  const status=(date,amount)=>(receipts.get(date)||0)>=quotaCents_(amount)-PAYMENT_TOLERANCE_CRC_*100?'Pagado':'Pendiente';
+  const edits=[];
+  for (const [date,record] of overrides) {
+    const row=original.find(entry=>entry.date===date),base=num_(record.CuotaOriginal),amount=num_(record.CuotaTotal);
+    if (!row || row.week!==num_(record.Semana)) throw new Error('Falta la cuota original del '+date+'.');
+    const priorAmount=date===context.date?summary.current:amount;
+    if (![quotaCents_(base),quotaCents_(priorAmount),quotaCents_(amount)].includes(quotaCents_(row.amount)))
+      throw new Error('La cuota del '+date+' cambió fuera de Flotilla; se requiere revisión.');
+    const quota=sheet.getRange(row.row,layout.total+1),state=sheet.getRange(row.row,layout.state+1);
+    if(quota.getFormula() || state.getFormula()) throw new Error('La cuota o el estado usa una fórmula que requiere revisión.');
+    const oldQuota=quota.getValue(),oldNote=quota.getNote(),oldState=state.getValue();
+    if ((receipts.get(date)||0)>quotaCents_(amount)+PAYMENT_TOLERANCE_CRC_*100) throw new Error('El abono existente supera la cuota ajustada del '+date+'.');
+    const nextState=(receipts.get(date)||0)===0 && row.amount===amount && !pendingStatus_(oldState) && oldState ? oldState : status(date,amount);
+    if (!pendingStatus_(oldState) && (receipts.get(date)||0)===0 && row.amount!==amount) throw new Error('La cuota del '+date+' figura pagada fuera de Flotilla; no se modificó.');
+    const notes=oldNote.split('\n').filter(line=>!line.startsWith(EXTERNAL_QUOTA_NOTE_)).filter(Boolean);
+    if(amount!==base) notes.push(EXTERNAL_QUOTA_NOTE_+dannyMoneyCell_(base)+' · Diferido '+dannyMoneyCell_(base-amount)+'.');
+    edits.push({quota,state,oldQuota,oldNote,oldState,amount,nextState,note:notes.join('\n'),row,date});
+  }
+  const oldTailRange=present.length ? sheet.getRange(first,1,present.length,width):null;
+  const oldTailValues=oldTailRange?.getValues(),oldTailNotes=oldTailRange?.getNotes();
   if (oldTailRange?.getFormulas().some(row=>row.some(Boolean))) throw new Error('Hay fórmulas en las cuotas diferidas.');
-  const toInsert=slots-oldTail.length;
-  let inserted=false, changed=false;
+  let inserted=false,changed=false;
   return {
     write() {
-      if (toInsert) { sheet.insertRowsAfter(first+oldTail.length-1,toInsert); inserted=true; }
+      if(toInsert){sheet.insertRowsAfter(first+present.length-1,toInsert);inserted=true;}
       changed=true;
-      quota.setValue(encode(newAmount));
-      const prior=oldNote.split('\n').filter(line=>!line.startsWith(EXTERNAL_QUOTA_NOTE_)).filter(Boolean);
-      if (newAmount!==summary.base) prior.push(EXTERNAL_QUOTA_NOTE_+dannyMoneyCell_(summary.base)+' · Diferido '+dannyMoneyCell_(summary.base-newAmount)+'.');
-      quota.setNote(prior.join('\n'));
-      state.setValue(status(context.date,newAmount));
-      if (!slots) return;
+      edits.forEach(e=>{
+        if(quotaCents_(legacyMoney_(e.oldQuota))!==quotaCents_(e.amount)) e.quota.setValue(typeof e.oldQuota==='string'?dannyMoneyCell_(e.amount):e.amount);
+        if(e.oldNote!==e.note)e.quota.setNote(e.note);
+        if(e.oldState!==e.nextState)e.state.setValue(e.nextState);
+      });
+      if(!slots)return;
+      const sameTail=tail.length===present.length && present.every((row,i)=>row.date===tail[i].date&&row.week===tail[i].week&&quotaCents_(row.amount)===quotaCents_(tail[i].amount));
+      if(sameTail)return;
       const values=Array.from({length:slots},(_,i)=>{
-        const row=Array(width).fill(''), entry=tail[i];
-        if (!entry) return row;
-        row[layout.week]=entry.week;
-        row[layout.date]=new Date(entry.date+'T12:00:00Z');
-        row[layout.total]=encode(entry.amount);
+        const row=Array(width).fill(''),entry=tail[i];if(!entry)return row;
+        row[layout.week]=entry.week;row[layout.date]=new Date(entry.date+'T12:00:00Z');row[layout.total]=encode(entry.amount);
         const before=previous.get(entry.date);
-        row[layout.state]=before?.amount===entry.amount && !pendingStatus_(before.state) && before.state
-          ? before.state : status(entry.date,entry.amount);
+        row[layout.state]=before?.amount===entry.amount&&!pendingStatus_(before.state)&&before.state ? before.state:status(entry.date,entry.amount);
         return row;
       });
-      if (toInsert) sheet.getRange(last.row,1,1,width).copyFormatToRange(sheet,1,width,first+oldTail.length,first+slots-1);
+      if(toInsert){
+        const destination=sheet.getRange(first+present.length,1,toInsert,width);
+        sheet.getRange(last.row,1,1,width).copyFormatToRange(sheet,1,width,first+present.length,first+slots-1);
+        const validations=sheet.getRange(last.row,1,1,width).getDataValidations()[0];
+        destination.setDataValidations(Array.from({length:toInsert},()=>validations.slice()));
+      }
       sheet.getRange(first,1,slots,width).setValues(values);
       sheet.getRange(first,layout.date+1,slots,1).setNumberFormat(sheet.getRange(last.row,layout.date+1).getNumberFormat());
       sheet.getRange(first,layout.week+1,slots,1).setNotes(values.map(row=>[row[layout.week]?EXTERNAL_TAIL_NOTE_:'']));
     },
-    restore() {
-      if (inserted) sheet.deleteRows(first+oldTail.length,toInsert);
-      if (!changed) return;
-      quota.setValue(oldQuota).setNote(oldNote);
-      state.setValue(oldState);
-      if (oldTailRange) oldTailRange.setValues(oldTailValues).setNotes(oldTailNotes);
+    verify() {
+      const rows=legacyQuotaRows_(sheet,layout).filter(row=>row.hasAmount);
+      if(new Set(rows.map(row=>row.date)).size!==rows.length)throw new Error('Se detectaron fechas duplicadas al comprobar el archivo.');
+      for(const e of edits)if(!rows.some(row=>row.date===e.date&&row.week===e.row.week&&quotaCents_(row.amount)===quotaCents_(e.amount)))throw new Error('No se confirmó la cuota del '+e.date+'.');
+      const actual=rows.filter(row=>row.date>last.date);
+      if(actual.length!==tail.length||actual.some((row,i)=>row.date!==tail[i].date||row.week!==tail[i].week||quotaCents_(row.amount)!==quotaCents_(tail[i].amount)))throw new Error('No se confirmó el calendario diferido completo.');
+    },
+    restore(){
+      if(inserted)sheet.deleteRows(first+present.length,toInsert);
+      if(!changed)return;
+      edits.forEach(e=>{e.quota.setValue(e.oldQuota).setNote(e.oldNote);e.state.setValue(e.oldState);});
+      if(oldTailRange)oldTailRange.setValues(oldTailValues).setNotes(oldTailNotes);
     }
   };
 }
